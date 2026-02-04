@@ -2,7 +2,7 @@ ARG BUILD_FROM
 FROM $BUILD_FROM
 
 # Setup base
-RUN apk add --no-cache openssl certbot
+RUN apk add --no-cache openssl certbot bind-tools jq
 
 # Copy data
 COPY app/*.sh /

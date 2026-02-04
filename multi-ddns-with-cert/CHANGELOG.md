@@ -2,9 +2,9 @@
 
 ## 2.0.0
 - Add support for FreeMyIP DDNS and Let's Encrypt certificates.
-- Update configuration to support FreeMyIP token.
-- Polish codebase.
-- Update the base image to 3.23
+- Update the base image to 3.23.
+- Add support for Let's Encrypt staging for testing purposes.
+- Backup the old certificates before deleting them for forced renewal.
 
 ## 1.3.0
 - Add support for freemyip.com DDNS service.

@@ -11,8 +11,8 @@ source /api_lib.sh
 
 set +e
 
-CERT_DIR=/data/letsencrypt
-
+GENERATED_CERT_DIR=/etc/letsencrypt
+CERT_DIR=/ssl
 # Let's encrypt
 LE_UPDATE="0"
 
@@ -28,6 +28,9 @@ DOMAINS=$(bashio::config 'domains')
 ALIASES=$(bashio::config 'aliases')
 WAIT_TIME=$(bashio::config 'seconds')
 WILDCARD=$(bashio::config 'wildcard_alias')
+STAGING=$(bashio::config 'lets_encrypt.staging')
+CERTFILE=$(bashio::config 'lets_encrypt.certfile')
+KEYFILE=$(bashio::config 'lets_encrypt.keyfile')
 
 export Dynu_Token=$DYNU_TOKEN
 export Freemyip_Token=$FREEMYIP_TOKEN
@@ -67,8 +70,16 @@ function get_public_ip() {
 
 # Function to get domains in current certificate
 function get_current_cert_domains() {
-  cert_domains=$(openssl x509 -in /ssl/fullchain.pem -noout -text | grep -E 'DNS:' |  sed 's/DNS://g; s/ //g')
+  cert_path="${CERT_DIR}/${CERTFILE}"
+  bashio::log.debug "** cert_path:" "$cert_path"
+  cert_details=$(openssl x509 -in ${cert_path} -noout -text 2> /dev/null)
+  cert_domains=$(echo "$cert_details" | grep -E 'DNS:' |  sed 's/DNS://g; s/ //g')
+  bashio::log.debug "** cert_domains: $cert_domains"
+  # check if the certificate is from staging, return 1 if it is, 0 otherwise
+  is_staging=$(echo "$cert_details" | grep -E 'Issuer:' | grep -c STAGING | xargs)
+  bashio::log.debug "** is_staging: $is_staging"
   IFS=',' read -ra cert_domains_array <<< "$cert_domains"
+  bashio::log.debug "** cert_domains_array: ${cert_domains_array[@]}"
 }
 
 # Function to get domains that should be included in the certificate
@@ -114,7 +125,7 @@ function get_month_epoch() {
 
 # Function to get the expiry date of the certificate
 function get_cert_expiry() {
-  expiration_date=$(openssl x509 -in /ssl/fullchain.pem -noout -dates -enddate | awk -F= '/notAfter/ {print $2}' 2> /dev/null)
+  expiration_date=$(openssl x509 -in ${CERT_DIR}/${CERTFILE} -noout -dates -enddate | awk -F= '/notAfter/ {print $2}' 2> /dev/null)
   if [ $? -eq 0 ]; then
     expiry_epoch=$(date -D "%b %d %H:%M:%S %Y GMT" -d "$expiration_date" +"%s")
     return 0
@@ -132,7 +143,10 @@ function le_renew() {
     # Skip update, if certificate will expire more than a month 
     if [ "$expiry_epoch" -ge "$one_month" ] && [ "$domains_in_cert_match" = true ]; then
       bashio::log.debug "Certificate is valid for more than a month, Skipping certificate update!!!"
+      bashio::log.debug "Updating last update timestamp..."
       LE_UPDATE="$(date +%s)"
+      bashio::log.debug "Set LE_UPDATE_SUCCESS to true..."
+      LE_UPDATE_SUCCESS=true
       return 0
     fi
     if [ "$domains_in_cert_match" = false ]; then
@@ -145,12 +159,20 @@ function le_renew() {
     bashio::log.info "Renew certificate for domains: $(echo -n "${DOMAINS}") and aliases: $(echo -n "${aliases}")"
 
     bashio::log.info "Force renewal certificates for domains: ${main_domains_array[@]}"
+    
+    STAGING_FLAG=""
+    if bashio::config.true 'lets_encrypt.staging'; then
+        bashio::log.info "Using Staging Let's Encrypt Environment (TEST CERTIFICATES)..."
+        STAGING_FLAG="--staging"
+    fi
+
     certbot certonly --force-renewal --manual --preferred-challenges dns --cert-name hass-cert \
       --manual-auth-hook /auth_script.sh \
       --manual-cleanup-hook /cleanup_script.sh \
       --register-unsafely-without-email --agree-tos \
       --deploy-hook /deploy_hook.sh \
       --non-interactive \
+      ${STAGING_FLAG} \
       ${main_domain_args[@]}
     renew_exit_code=$?
     
@@ -158,32 +180,45 @@ function le_renew() {
     if [ $renew_exit_code -ne 0 ]; then
       bashio::log.warning "Certbot renewal exit code:" "$renew_exit_code!!!!"
       bashio::log.warning "Skipping certificate renewal for some time!!!"
+      # copy back the old certificate
+      bashio::log.info "Copying back the old certificate..."
+      cp ${CERT_DIR}/${CERTFILE}.bak ${CERT_DIR}/${CERTFILE}
+      cp ${CERT_DIR}/${CERTKEY}.bak ${CERT_DIR}/${CERTKEY}
+      bashio::log.debug "Set LE_UPDATE_SUCCESS to false..."
+      LE_UPDATE_SUCCESS=false
     else
       bashio::log.info "Successfully deploy certificates with base domains!"
       # If there are some domain with *, we will add them by expand
+      # We can't  do it in one go, as certbot will try to challenge each domain and 
+      # its wildcard domain, while both should share same 
       if [ ${#domain_args[@]} -gt ${#main_domain_args[@]} ]; then
         domains_in_cert_match=false
+        delay=180
+        bashio::log.info "Waiting for $delay seconds before expanding certificates with wildcards domains..."
+        sleep $delay
         bashio::log.info "Expanding certificates for domains: ${domains_array[@]}"
-        bashio::log.debug "Wait for 60 sec..."
-        sleep 60
         certbot certonly --expand --manual --preferred-challenges dns --cert-name hass-cert \
           --manual-auth-hook /auth_script.sh \
           --manual-cleanup-hook /cleanup_script.sh \
           --register-unsafely-without-email --agree-tos \
           --deploy-hook /deploy_hook.sh \
           --non-interactive \
+          ${STAGING_FLAG} \
           ${domain_args[@]}
         if [ $? -ne 0 ]; then
-          bashio::log.warning "Certbot expand exit code:" "$?"
+          bashio::log.warning "Failed to expand certificates with wildcards domains!"
+          bashio::log.debug "Set LE_UPDATE_SUCCESS to false..."
+          LE_UPDATE_SUCCESS=false
         else
           domains_in_cert_match=true
           bashio::log.info "Successfully expanding the certificates to with sub-domains!"
         fi
       fi
+      LE_UPDATE="$(date +%s)"
+      bashio::log.debug "Set LE_UPDATE_SUCCESS to true..."
+      LE_UPDATE_SUCCESS=true
+      bashio::log.debug "Last cert check at epoch:" "$LE_UPDATE"
     fi
-
-    LE_UPDATE="$(date +%s)"
-    bashio::log.debug "Next update at epoch:" "$LE_UPDATE"
 }
 
 ########################
@@ -197,6 +232,9 @@ bashio::log.info "ipv6:" "$ipv6"
 # Get the domains required in the certificate
 get_domains_arrays
 
+# If we need to force renewal, set need_to_renew to true
+need_to_renew=false
+
 # Check if domains are included in the current certificate or different
 domains_in_cert_match=true
 if [ "${#cert_domains_array[@]}" -eq "${#domains_array[@]}" ]; then
@@ -207,41 +245,65 @@ if [ "${#cert_domains_array[@]}" -eq "${#domains_array[@]}" ]; then
     fi
   done
 else
+  bashio::log.warning "Domains are changed!!!!"
   domains_in_cert_match=false
 fi
 
-# remove the old certificates, if it is not matched
-if [ "$domains_in_cert_match" = false ]; then
-  bashio::log.warning "Domains are changed, deleting old certificates in ${CERT_DIR}!!!!"
-  rm -rf ${CERT_DIR}/*
+# remove the old certificates, if it is not matched 
+if [ "$domains_in_cert_match" = false ] ; then
+  bashio::log.warning "Domains are changed, FORCE RENEWAL!!!!"
+  need_to_renew=true
+else
+  bashio::log.info "The current certificates in ${CERT_DIR} has the required domains!!!!"
+fi
+# if current certificate is from staging + lets_encrypt.staging is false, force renewal
+if [ "$is_staging" = 1 ] && ! bashio::config.true 'lets_encrypt.staging'; then
+  bashio::log.warning "Certificate is from staging, FORCE RENEWAL!!!!"
+  need_to_renew=true
+fi
+
+if [ "$need_to_renew" = true ]; then
+  bashio::log.info "Backing up old cert file ${CERT_DIR}/${CERTFILE} to ${CERT_DIR}/fullchain.pem.bak"
+  mv ${CERT_DIR}/${CERTFILE} ${CERT_DIR}/fullchain.pem.bak
+  bashio::log.info "Backing up old cert file ${CERT_DIR}/${KEYFILE} to ${CERT_DIR}/privkey.pem.bak"
+  mv ${CERT_DIR}/${KEYFILE} ${CERT_DIR}/privkey.pem.bak
 
   # Register/generate certificate if terms accepted
   if bashio::config.true 'lets_encrypt.accept_terms'; then
   # Init folder structs
-      bashio::log.info "Create ${CERT_DIR}..."
-      mkdir -p "${CERT_DIR}"
+      bashio::log.info "Create ${GENERATED_CERT_DIR}..."
+      mkdir  -p "${GENERATED_CERT_DIR}"
 
       # Generate new certs config
-      if [ ! -d "${CERT_DIR}/live" ]; then
-          bashio::log.info "Generate basic config in ${CERT_DIR}..."
+      if [ ! -d "${GENERATED_CERT_DIR}/live" ]; then
+          bashio::log.info "Generate basic config in ${GENERATED_CERT_DIR}..."
           certbot certonly --non-interactive \
               --register-unsafely-without-email --agree-tos \
               -d yourdomain.com &> /dev/null || true
+          
+          # If we are using valid certs, we need to register first
+          if ! bashio::config.true 'lets_encrypt.staging'; then
+             # We run a dummy registration to ensure account creation if needed, 
+             # though the main loop handles it. Ideally we rely on the main renewal.
+             true 
+          fi
       fi
   fi
 else
-  bashio::log.info "The current certificates in /ssl/ has the required domains!!!!"
   get_cert_expiry
   get_month_epoch
   if [ "$expiry_epoch" -ge "$one_month" ]; then
-    bashio::log.info "The current certificates will be expire in more than a month, script will skip cert renewal!!!!!"
+    bashio::log.info "The current certificates will be expire in more than a month, script will skip cert renewal!!!!"
   fi
 fi
+
+LE_UPDATE_SUCCESS=false
 
 # Loop to update the DDNS with public ip periodically.
 while true; do
   get_public_ip
 
+  # Update the DDNS providers with the current public ip
   for domain in ${DOMAINS}; do
     # Skipping any *.xxx.duckdns.org  or *.xxx.${dynu_domain}.org or *.xxx.freemyip.com
     if [[ $domain != *"*."* ]]; then
@@ -306,10 +368,17 @@ while true; do
   done
   now="$(date +%s)"
   bashio::log.debug "Time Now:" "${now}"
-  bashio::log.debug "Last Update was at:" "${LE_UPDATE}"
-  if bashio::config.true 'lets_encrypt.accept_terms' && [ $((now - LE_UPDATE)) -ge 43200 ]; then
-    bashio::log.debug "Time to update the certificates..."
-    le_renew
+  bashio::log.debug "Last Cert check was at:" "${LE_UPDATE}"
+  if bashio::config.true 'lets_encrypt.accept_terms'; then
+    # Check if it's time to renew the certificates every 12 hours
+    if [ $((now - LE_UPDATE)) -ge 43200 ]; then
+      bashio::log.debug "Time to update the certificates..."
+      le_renew
+    # Try to renew the certificates after 3 hours if last attempt failed 
+    elif [ $((now - LE_UPDATE)) -ge 10800 ] && [ "$LE_UPDATE_SUCCESS" = false ]; then
+      bashio::log.warning "Time to try renewing the certificates again..."
+      le_renew
+    fi
   fi
 
   bashio::log.debug "Sleep for:" "${WAIT_TIME} Sec"

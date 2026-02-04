@@ -25,6 +25,8 @@ Special thanks to [@Koying](https://github.com/koying), as this code is inspired
 3. Or, simply click the button below to add it automatically:
 
 [![Add Repository](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fmodestpharaoh%2Fhassio-multi-ddns-with-cert-addon)
+4. Refresh the Add-on Store
+5. Install the **Multi-DDNS-with-cert** add-on
 
 ## License
 

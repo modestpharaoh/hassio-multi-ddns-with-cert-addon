@@ -44,9 +44,19 @@ function verify_challenge() {
     EXPECTED_TXT=$2
 
     TXT_RECORD="_acme-challenge.$domain"
-    TIMEOUT_SECONDS=120
+    TIMEOUT_SECONDS=180
     CHECK_INTERVAL_SECONDS=10
     elapsed_time=0
+
+    # Check if dig is available
+    if ! command -v dig &> /dev/null; then
+        bashio::log.warning "dig command not found. Skipping local verification of TXT record propagation."
+        # We assume propagation might happen, so we sleep a safe amount and return success to let Certbot try.
+        # Returning failure here would abort the whole process, which we don't want if only local verification fails.
+        bashio::log.info "Waiting 60 seconds for propagation (blindly)..."
+        sleep 60
+        return 0
+    fi
 
     bashio::log.debug "Domain $domain: Verify challenge before return..."
     for ((i=0; i<TIMEOUT_SECONDS; i+=CHECK_INTERVAL_SECONDS)); do
@@ -73,8 +83,8 @@ function verify_challenge() {
 
         # Check if the total elapsed time exceeds the timeout
         if [ $elapsed_time -ge $TIMEOUT_SECONDS ]; then
-            bashio::log.debug "Timeout reached. Exiting!"
-            return 1
+            bashio::log.warning "Timeout reached locally verifying TXT record. Proceeding anyway..."
+            return 0
         fi
     done
     return 0
