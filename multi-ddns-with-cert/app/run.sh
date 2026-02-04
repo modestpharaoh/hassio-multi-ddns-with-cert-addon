@@ -22,6 +22,7 @@ if bashio::config.has_value "ipv6"; then IPV6=$(bashio::config 'ipv6'); else IPV
 IPV4_="https://ifconfig.co/ip"
 IPV6_="https://ifconfig.co/ip6"
 DYNU_TOKEN=$(bashio::config 'dynu_token')
+FREEMYIP_TOKEN=$(bashio::config 'freemyip_token')
 DUCK_TOKEN=$(bashio::config 'duck_token')
 DOMAINS=$(bashio::config 'domains')
 ALIASES=$(bashio::config 'aliases')
@@ -29,8 +30,10 @@ WAIT_TIME=$(bashio::config 'seconds')
 WILDCARD=$(bashio::config 'wildcard_alias')
 
 export Dynu_Token=$DYNU_TOKEN
+export Freemyip_Token=$FREEMYIP_TOKEN
 export Duck_Token=$DUCK_TOKEN
 bashio::log.debug "Dynu Token:" "$Dynu_Token"
+bashio::log.debug "FreeMyIP Token:" "$Freemyip_Token"
 bashio::log.debug "DuckDNS Token:" "$Duck_Token"
 prv_ipv4=""
 prv_ipv6=""
@@ -240,7 +243,7 @@ while true; do
   get_public_ip
 
   for domain in ${DOMAINS}; do
-    # Skipping any *.xxx.duckdns.org  or *.xxx.${dynu_domain}.org
+    # Skipping any *.xxx.duckdns.org  or *.xxx.${dynu_domain}.org or *.xxx.freemyip.com
     if [[ $domain != *"*."* ]]; then
       if [[ $domain == *"duckdns.org" ]]; then
         
@@ -260,6 +263,23 @@ while true; do
           bashio::log.debug "Domain ${domain}: DuckDNS update IP response:" "${duck_ipv6_resp}"
         else
           bashio::log.debug "Domain ${domain}: Skipping DuckDNS IPv6 update, as IPv6 is empty!!"
+        fi
+
+      elif [[ $domain == *"freemyip.com" ]]; then
+        # Update FreeMyIP domain
+        
+        # IPv4
+        if [ -n "$ipv4" ] ; then
+           bashio::log.debug "Domain ${domain}: Updating FreeMyIP with IPv4: $ipv4"
+           freemyip_ipv4_resp=$(curl -s -f -m 10 "https://freemyip.com/update?token=${Freemyip_Token}&domain=${domain}&myip=${ipv4}")
+           bashio::log.debug "Domain ${domain}: FreeMyIP update IP response:" "${freemyip_ipv4_resp}"
+        fi
+
+        # IPv6
+        if [ -n "$ipv6" ] ; then
+           bashio::log.debug "Domain ${domain}: Updating FreeMyIP with IPv6: $ipv6"
+           freemyip_ipv6_resp=$(curl -s -f -m 10 "https://freemyip.com/update?token=${Freemyip_Token}&domain=${domain}&myip=${ipv6}")
+           bashio::log.debug "Domain ${domain}: FreeMyIP update IPv6 response:" "${freemyip_ipv6_resp}"
         fi
 
       else

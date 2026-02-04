@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.0
+- Add support for FreeMyIP DDNS and Let's Encrypt certificates.
+- Update configuration to support FreeMyIP token.
+- Polish codebase.
+- Update the base image to 3.23
+
 ## 1.3.0
 - Add support for freemyip.com DDNS service.
 

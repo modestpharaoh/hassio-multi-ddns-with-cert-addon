@@ -8,6 +8,7 @@ source /api_lib.sh
 
 DUCKDNS_TOKEN=${Duck_Token}
 DYNU_TOKEN=${Dynu_Token}
+FREEMYIP_TOKEN=${Freemyip_Token}
 domain="$CERTBOT_DOMAIN"
 TXT_NAME="_acme-challenge"
 TXT_VALUE="$CERTBOT_VALIDATION"
@@ -22,6 +23,9 @@ if [[ $domain != *"*."* ]]; then
         rm_duck_txt_record "$domain" "$DUCKDNS_TOKEN"
 
         deploy_duck_txt_record "$domain" "$DUCKDNS_TOKEN" "$TXT_VALUE"
+    elif [[ $domain == *"freemyip.com" ]]; then
+        bashio::log.debug "Domain $domain: FreeMyIP deploy challenge..."
+        deploy_freemyip_txt_record "$domain" "$FREEMYIP_TOKEN" "$TXT_VALUE"
     else
         bashio::log.debug "Domain $domain: DynuDNS deploy challenge..."
         

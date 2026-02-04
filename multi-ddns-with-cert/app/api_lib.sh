@@ -188,3 +188,40 @@ function rm_dynu_txt_records() {
         return 1
     fi
 }
+
+# Function to deploy FreeMyIP TXT record
+# Usage: deploy_freemyip_txt_record "$domain" "$token" "$txt_value"
+function deploy_freemyip_txt_record() {
+    domain="$1"
+    FREEMYIP_TOKEN="${2}"
+    TXT_VALUE="${3}"
+
+    bashio::log.debug "Domain $domain: FreeMyIP deploy challenge..."
+    
+    # FreeMyIP uses a GET request to update the TXT record
+    # https://freemyip.com/update?token=YOUR_TOKEN&domain=YOUR_DOMAIN.freemyip.com&txt=my%20test%20text
+    response=$(curl -s "https://freemyip.com/update?token=${FREEMYIP_TOKEN}&domain=${domain}&txt=${TXT_VALUE}")
+
+    # Output the response (for debugging purposes)
+    bashio::log.debug "Domain $domain: FreeMyIP Update Response: $response"
+    
+    verify_challenge "$domain" "$TXT_VALUE"
+    return 0
+}
+
+# Function to delete TXT record for FreeMyIP
+# Usage: rm_freemyip_txt_record "${domain}" "$token"
+function rm_freemyip_txt_record() {
+    domain="$1"
+    FREEMYIP_TOKEN="${2}"
+
+    bashio::log.debug "Domain $domain: Cleaning up FreeMyIP TXT record..."
+    
+    # To "remove" or clear the TXT record, we can set it to an empty string or a space. 
+    # Documentation doesn't explicitly state a 'delete' command for TXT, but emptying it is standard practice.
+    # Using a space " " or just empty "txt="
+    
+    clear_resp=$(curl -s "https://freemyip.com/update?token=${FREEMYIP_TOKEN}&domain=${domain}&txt=")
+    bashio::log.debug "Domain $domain: Clear FreeMyIP TXT record response:" "${clear_resp}"
+    return 0
+}

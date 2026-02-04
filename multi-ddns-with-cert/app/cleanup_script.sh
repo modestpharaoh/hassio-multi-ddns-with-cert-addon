@@ -8,6 +8,7 @@ source /api_lib.sh
 
 DUCKDNS_TOKEN=${Duck_Token}
 DYNU_TOKEN=${Dynu_Token}
+FREEMYIP_TOKEN=${Freemyip_Token}
 domain="$CERTBOT_DOMAIN"
 TXT_NAME="_acme-challenge"
 TXT_VALUE="$CERTBOT_VALIDATION"
@@ -15,6 +16,8 @@ TXT_VALUE="$CERTBOT_VALIDATION"
 if [[ $domain != *"*."* ]]; then
     if [[ $domain == *"duckdns.org" ]]; then
         rm_duck_txt_record "$domain" "$DUCKDNS_TOKEN"
+    elif [[ $domain == *"freemyip.com" ]]; then
+        rm_freemyip_txt_record "$domain" "$FREEMYIP_TOKEN"
     else
         # Getting the Dynu DNS domain IDs
         DOMAINID=$(get_dynu_domain_id $domain $DYNU_TOKEN)
