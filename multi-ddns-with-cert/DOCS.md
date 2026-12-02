@@ -1,49 +1,50 @@
 # Home Assistant Add-on: Multi-DDNS-with-cert
 
-## WARNING
-* The code is not perfect, run it at your own risk.
+Automatically update Dynamic DNS records across **DuckDNS**, **DynuDNS**, and **FreeMyIP**, and issue/renew a unified **Let's Encrypt** SSL certificate (including wildcard subdomains and custom CNAME aliases) using DNS-01 validation.
+
+---
 
 ## Installation
 
-1. Add this URL to your Home Assistant Add-on repositories:
-   `https://github.com/modestpharaoh/hassio-multi-ddns-with-cert-addon`
-2. Update the add-on list.
-3. Install the **Multi-DDNS-with-cert** add-on.
+1. Add this repository URL in **Settings → Add-ons → Add-on Store → ⋮ → Repositories**:
+   ```text
+   https://github.com/modestpharaoh/hassio-multi-ddns-with-cert-addon
+   ```
+2. Refresh the Add-on Store and install **Multi-DDNS-with-cert**.
+3. Configure at least one DDNS provider token and your `domains` list (see below).
+4. Start the add-on and check the **Log** tab to confirm DDNS updates and certificate issuance.
 
-## How to use
+---
 
-### Get Dynu DNS domain
+## Provider Setup
 
-1. Visit [dynu.com](https://www.dynu.com) and create an account using one of the available services (Google, Github, Twitter, Persona, Reddit).
-2. In the **Control Panel**, go to the **DDNS Services** section and click **Add**. Choose a domain and type your desired subdomain.
-3. If registration is successful, the subdomain will be listed in the **DDNS Services** section along with your current IP address. This IP will be automatically updated by the add-on.
-4. In the add-on configuration tab:
-    - Copy the **API credentials** (client ID/secret or simplified API key if applicable) from the control panel and paste them into the `dynu_token` option.
-    - Update the `domains` list with your full registered domain name. E.g., `my-domain.ddnsfree.com`.
+You only need to configure tokens for the providers whose domains appear in your `domains` list.
 
-NOTE: Any sub-domains other than duckdns.org & freemyip.com will be treated as a valid domain for Dynu DNS, as Dynu DNS supports custom domains.
+### DuckDNS
 
-### Get Duck DNS domain
+1. Sign in at [duckdns.org][duckdns] and create a subdomain (e.g., `my-home.duckdns.org`).
+2. Copy your account **Token** from the top of the page into `duck_token`.
+3. Add `my-home.duckdns.org` (and optionally `*.my-home.duckdns.org`) to `domains`.
 
-1. Visit [DuckDNS.org](https://www.duckdns.org/) and create an account.
-2. In the **Domains** section, enter your desired subdomain and click **add domain**.
-3. If successful, the domain will appear in the list.
-4. In the add-on configuration tab:
-    - Copy the **Token** displayed at the top of the DuckDNS page and paste it into the `duck_token` option.
-    - Update the `domains` list with your full domain. E.g., `my-domain.duckdns.org`.
+### DynuDNS
 
-### Get FreeMyIP domain
+1. Sign in at [dynu.com][dynudns] and add a DDNS hostname under **Control Panel → DDNS Services** (e.g., `my-home.ddnsfree.com`).
+2. Copy your **API Key** from **Control Panel → API Credentials** into `dynu_token`.
+3. Add `my-home.ddnsfree.com` (and optionally `*.my-home.ddnsfree.com`) to `domains`.
 
-1. Visit [FreeMyIP.com](https://freemyip.com/).
-2. Follow the instructions to generate a domain (usually clicking a simple link).
-3. The returned URL will contain a token. E.g., `https://freemyip.com/update?token=YOUR_TOKEN&domain=YOUR_DOMAIN.freemyip.com`.
-4. In the add-on configuration tab:
-    - Extract the token from the URL and paste it into the `freemyip_token` option.
-    - Update the `domains` list with your full domain. E.g., `my-domain.freemyip.com`.
+> **Note:** Any domain that does not end in `duckdns.org` or `freemyip.com` is routed to DynuDNS (supporting custom domains hosted on Dynu).
+
+### FreeMyIP
+
+1. Visit [freemyip.com][freemyip] and claim a subdomain (e.g., `my-home.freemyip.com`).
+2. Extract the `token` value from the update URL (`https://freemyip.com/update?token=YOUR_TOKEN&domain=...`) and paste it into `freemyip_token`.
+3. Add `my-home.freemyip.com` (and optionally `*.my-home.freemyip.com`) to `domains`.
+
+---
 
 ## Configuration
 
-Add-on configuration example:
+### Example Configuration
 
 ```yaml
 lets_encrypt:
@@ -51,26 +52,28 @@ lets_encrypt:
   certfile: fullchain.pem
   keyfile: privkey.pem
   staging: false
-duck_token: sdfj-213sdsd1023-dslfjsd-12321
-dynu_token: 213232sdsd324324
-freemyip_token: 324234234234
+  email: you@example.com
+duck_token: your-duckdns-token
+dynu_token: your-dynu-api-key
+freemyip_token: your-freemyip-token
 domains:
-  - my-domain.dynudns.org
-  - my-domain.duckdns.org
-  - my-domain.freemyip.com
+  - my-home.duckdns.org
+  - "*.my-home.duckdns.org"
+  - my-home.ddnsfree.com
+  - "*.my-home.ddnsfree.com"
+  - my-home.freemyip.com
+  - "*.my-home.freemyip.com"
 aliases:
-  - domain: ha.my-domain.com
-    alias: my-domain.dynudns.org
-  - domain: ha.my-domain.com
-    alias: my-domain.duckdns.org
-  - domain: ha.my-domain.com
-    alias: my-domain.freemyip.com
+  - domain: ha.example.com
+    alias: my-home.duckdns.org
 wildcard_alias: false
 seconds: 300
 log_level: info
 ```
 
-Additionally, you'll need to configure Home Assistant Core to use the generated SSL certificates. Add the following to your `configuration.yaml` under the `http` integration:
+### Home Assistant `configuration.yaml`
+
+After the add-on deploys your certificate to `/ssl/`, enable HTTPS in Home Assistant Core:
 
 ```yaml
 http:
@@ -78,76 +81,92 @@ http:
   ssl_key: /ssl/privkey.pem
 ```
 
-### Option Group: `lets_encrypt`
+Then restart Home Assistant Core.
 
-These settings apply only to Let's Encrypt SSL certificates.
+---
 
-#### Option: `lets_encrypt.accept_terms`
-Set this to `true` to accept the Let's Encrypt [Subscriber Agreement](https://letsencrypt.org/repository/). This is required to generate certificates.
+## Options Reference
 
-#### Option: `lets_encrypt.certfile`
-The filename of the certificate generated by Let's Encrypt. The default `fullchain.pem` is recommended.
-**Note**: The file is stored in `/ssl/`.
+### `lets_encrypt`
 
-#### Option: `lets_encrypt.keyfile`
-The filename of the private key. The default `privkey.pem` is recommended.
-**Note**: The file is stored in `/ssl/`.
+| Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `accept_terms` | `bool` | `false` | Set to `true` to accept the [Let's Encrypt Subscriber Agreement](https://letsencrypt.org/repository/) and enable SSL management. |
+| `certfile` | `str` | `fullchain.pem` | Certificate filename written inside `/ssl/`. |
+| `keyfile` | `str` | `privkey.pem` | Private key filename written inside `/ssl/`. |
+| `staging` | `bool` | `false` | Optional. Use Let's Encrypt's staging environment for testing without consuming production rate limits. Staging certificates are **not trusted by browsers**. |
+| `email` | `email` | *(unset)* | Optional. Contact email registered with Let's Encrypt for account & certificate notices. If omitted, registers without an email. |
 
-#### Option: `lets_encrypt.staging`
-Set this to `true` to use the Let's Encrypt staging environment. This is useful for testing certificate generation without hitting the rate limits of the production environment.
-**Note**: Certificates generated in the staging environment are not trusted by browsers.
+### General & Provider Options
 
-### Option: `ipv4` (Optional)
-Override auto-detection by specifying a static IPv4 address or an API URL to fetch it from (e.g., `https://api.ipify.org/`).
+| Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `duck_token` | `password` | *(optional)* | DuckDNS account token. Required only if a `duckdns.org` domain is configured. |
+| `dynu_token` | `password` | *(optional)* | DynuDNS API key. Required only if a Dynu domain is configured. |
+| `freemyip_token` | `password` | *(optional)* | FreeMyIP token. Required only if a `freemyip.com` domain is configured. |
+| `domains` | `list(str)` | `[]` | Domains (and optional wildcard entries like `"*.my-home.duckdns.org"`) to update and include in the SSL certificate. |
+| `aliases` | `list(object)` | `[]` | Optional custom-domain CNAME mappings (`domain` → `alias`). See [Custom Domain Aliases](#custom-domain-aliases). |
+| `wildcard_alias` | `bool` | `false` | Enables `ipv4WildcardAlias` / `ipv6WildcardAlias` when updating DynuDNS IP records. |
+| `ipv4` | `str` | *(auto)* | Optional static IPv4 address or URL returning your plain-text public IPv4. |
+| `ipv6` | `str` | *(auto)* | Optional static IPv6 address or URL returning your plain-text public IPv6. |
+| `seconds` | `int` (`≥ 60`) | `300` | Interval in seconds between DDNS IP checks. |
+| `log_level` | `str` | `info` | One of `trace`, `debug`, `info`, `notice`, `warning`, `error`, `fatal`. |
 
-### Option: `ipv6` (Optional)
-Override auto-detection by specifying a static IPv6 address or an API URL to fetch it from (e.g., `https://api6.ipify.org/`).
+---
 
-### Option: `duck_token` (Optional)
-The DuckDNS token required to update your DuckDNS domains.
+## How Certificate Renewal Works
 
-### Option: `dynu_token` (Optional)
-The DynuDNS API Key (or password) used to update your Dynu domains.
+- **Persistent ACME Storage:** Certbot accounts, certificates, and logs are persisted under `/data/letsencrypt` so container restarts and upgrades reuse your existing Let's Encrypt account rather than creating new registrations.
+- **Safe Atomic Deployment:** Your live `/ssl/fullchain.pem` and `/ssl/privkey.pem` are never moved or deleted before Certbot succeeds. On successful renewal, existing files are backed up to `.bak` and the new files are atomically moved into place.
+- **Two-Step Wildcard Issuance:** Because DuckDNS and FreeMyIP store a single TXT record per domain, requesting both `example.duckdns.org` and `*.example.duckdns.org` simultaneously causes overlapping `_acme-challenge` values. When wildcards are present alongside base domains, the add-on validates base domains first, waits 120 seconds for DNS caches to clear, and then expands the certificate to include wildcards.
+- **Renewal & Retry Schedule:** Certificates are checked every **12 hours** and renewed automatically when fewer than **30 days** remain (or immediately if configured domains or staging mode change). Failed attempts back off for **3 hours** before retrying.
 
-### Option: `freemyip_token` (Optional)
-The FreeMyIP token found in your update URL. Required for FreeMyIP domains.
+---
 
-### Option: `domains`
-A list of the full domain names you have registered (e.g., `my-subdomain.duckdns.org` or `my-subdomain.freemyip.com`).
+## Custom Domain Aliases
 
-### Option: `aliases` (Optional)
-A list mapping your own custom domain to one of your DDNS domains. This is useful if you own a domain (e.g., `ha.example.com`) and want to point it to your dynamic IP via a CNAME record.
-- Create a CNAME record on your domain registrar pointing `ha.example.com` to `my-subdomain.duckdns.org`.
-- Configure the alias here so the certificate includes your custom domain.
+To include a custom domain you own (e.g., `ha.example.com`) using one of your DDNS domains for DNS-01 validation:
 
-**Note**: For successful DNS-01 challenges with aliases, you may need a CNAME for the challenge record as well:
-```
-CNAME _acme-challenge.ha.example.com   _acme-challenge.my-subdomain.duckdns.org
-```
+1. Create a `CNAME` record at your registrar:
+   ```text
+   CNAME  ha.example.com                  ->  my-home.duckdns.org
+   CNAME  _acme-challenge.ha.example.com  ->  _acme-challenge.my-home.duckdns.org
+   ```
+2. Add the mapping under `aliases`:
+   ```yaml
+   aliases:
+     - domain: ha.example.com
+       alias: my-home.duckdns.org
+   ```
 
-### Option: `wildcard_alias` (Optional)
-Set to `true` if you want to request a wildcard certificate for your domains (e.g., `*.my-domain.dynudns.org`). Note that this might require specific provider support.
+The add-on will publish the DNS-01 challenge through the backing DDNS provider and verify `_acme-challenge.ha.example.com`.
 
-### Option: `seconds`
-The interval (in seconds) to check for IP changes. Default is 300 seconds (5 minutes).
+---
 
-### Option: `log_level` (Optional)
-Controls the verbosity of logs. Options: `trace`, `debug`, `info`, `notice`, `warning`, `error`, `fatal`. Default is `info`.
+## Troubleshooting
 
-## Known Issues and Limitations
+### Testing Without Hitting Rate Limits
+Set `lets_encrypt.staging: true` and `log_level: debug` when first configuring multiple domains/wildcards. Staging uses a separate Certbot lineage (`hass-cert-staging`), so once everything succeeds, simply switch `staging: false` and restart to issue your trusted production certificate.
+
+### Let's Encrypt Rate Limits
+If you hit a temporary Let's Encrypt rate limit (e.g., after repeated manual retries), check the retry timestamp in the log and wait until the window resets. Because ACME accounts persist in `/data/letsencrypt`, normal restarts will not consume new registration quota.
+
+### Recovering Missing Certificates
+If a previous version or external change left `/ssl/fullchain.pem` or `/ssl/privkey.pem` missing while `.bak` backups exist in `/ssl/`, this add-on automatically restores the missing file(s) from `.bak` on startup.
+
+### Known Limitations
 - A free DynuDNS account is limited to four subdomains.
+- Only 64-bit architectures (`aarch64`, `amd64`) are supported, matching Home Assistant's supported platforms.
 
-## Credits
-This add-on is heavily inspired by the official DuckDNS add-on.
+---
 
 ## Support
-- The Home Assistant [Community Forum][forum].
-- In case you've found a bug, please [open an issue on our GitHub][issue].
+
+- Home Assistant [Community Forum][forum]
+- Report bugs or feature requests on [GitHub Issues][issue]
 
 [forum]: https://community.home-assistant.io
-[issue]: https://github.com/modestpharaoh/hassio-addons/issues
-[dynudns]: https://www.dynudns.org
+[issue]: https://github.com/modestpharaoh/hassio-multi-ddns-with-cert-addon/issues
+[dynudns]: https://www.dynu.com
 [duckdns]: https://www.duckdns.org
 [freemyip]: https://freemyip.com
-[dynudns-faq]: https://www.dynu.com/FAQ/Dynamic-DNS-Service
-[HTTP]: https://www.home-assistant.io/integrations/http/

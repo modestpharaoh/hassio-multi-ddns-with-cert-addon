@@ -1,17 +1,15 @@
 {
   "name": "Multi-DDNS-with-cert",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "slug": "multiddnswithcert",
-  "description": "Free Dynamic DNS via Multi DDNS Provider with Let's Encrypt support",
+  "description": "Free Dynamic DNS via DuckDNS, DynuDNS, and FreeMyIP with automated Let's Encrypt SSL certificates",
   "url": "https://github.com/modestpharaoh/hassio-multi-ddns-with-cert-addon",
   "arch": [
-    "armhf",
     "aarch64",
-    "amd64",
-    "i386"
+    "amd64"
   ],
   "startup": "services",
-  "init": "false",
+  "init": false,
   "map": [
     "ssl:rw"
   ],
@@ -22,15 +20,10 @@
       "keyfile": "privkey.pem",
       "staging": false
     },
-    "duck_token": null,
-    "dynu_token": null,
-    "freemyip_token": null,
-    "domains": [
-      null
-    ],
+    "domains": [],
     "aliases": [],
     "wildcard_alias": false,
-    "seconds": 120,
+    "seconds": 300,
     "log_level": "info"
   },
   "schema": {
@@ -38,13 +31,14 @@
       "accept_terms": "bool",
       "certfile": "str",
       "keyfile": "str",
-      "staging": "bool?"
+      "staging": "bool?",
+      "email": "email?"
     },
     "ipv4": "str?",
     "ipv6": "str?",
-    "duck_token": "str",
-    "dynu_token": "str",
-    "freemyip_token": "str",
+    "duck_token": "password?",
+    "dynu_token": "password?",
+    "freemyip_token": "password?",
     "domains": [
       "str"
     ],
@@ -55,7 +49,7 @@
       }
     ],
     "wildcard_alias": "bool",
-    "seconds": "int",
+    "seconds": "int(60,)",
     "log_level": "list(trace|debug|info|notice|warning|error|fatal)?"
   }
 }
