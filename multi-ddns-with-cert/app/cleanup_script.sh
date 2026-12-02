@@ -1,32 +1,43 @@
-#!/usr/bin/env bashio
+#!/usr/bin/env bash
+# shellcheck shell=bash
 
-source /api_lib.sh
+set -u
+exec 3>&1
 
-# bashio::log.level "debug"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=/api_lib.sh
+source "${SCRIPT_DIR%/}/api_lib.sh"
 
-# This script is called during the authentication phase to clear the DNS TXT record.
+set +e
 
-DUCKDNS_TOKEN=${Duck_Token}
-DYNU_TOKEN=${Dynu_Token}
-FREEMYIP_TOKEN=${Freemyip_Token}
-domain="$CERTBOT_DOMAIN"
-TXT_NAME="_acme-challenge"
-TXT_VALUE="$CERTBOT_VALIDATION"
+DUCKDNS_TOKEN="${Duck_Token:-}"
+DYNU_TOKEN="${Dynu_Token:-}"
+FREEMYIP_TOKEN="${Freemyip_Token:-}"
 
-if [[ $domain != *"*."* ]]; then
-    if [[ $domain == *"duckdns.org" ]]; then
-        rm_duck_txt_record "$domain" "$DUCKDNS_TOKEN"
-    elif [[ $domain == *"freemyip.com" ]]; then
-        rm_freemyip_txt_record "$domain" "$FREEMYIP_TOKEN"
-    else
-        # Getting the Dynu DNS domain IDs
-        DOMAINID=$(get_dynu_domain_id $domain $DYNU_TOKEN)
-        if [ $? -eq 0 ]; then
-            rm_dynu_txt_records "$domain" "$DYNU_TOKEN" "$DOMAINID"
-        else
-            bashio::log.warning "Domain $domain: Can't delete TXT DNS records without the domain ID!!!"
-        fi
-    fi
+# Strip leading wildcard prefix defensively (Certbot already omits "*." in CERTBOT_DOMAIN)
+raw_certbot_domain="${CERTBOT_DOMAIN:-}"
+domain="${raw_certbot_domain#\*.}"
+target_domain="$(resolve_alias_target "${domain}")"
+
+log_debug "DNS-01 cleanup hook: domain=${domain}, target_domain=${target_domain}"
+
+if [[ "${target_domain}" == *"duckdns.org" ]]; then
+  if [ -n "${DUCKDNS_TOKEN}" ]; then
+    rm_duck_txt_record "${target_domain}" "${DUCKDNS_TOKEN}"
+  fi
+
+elif [[ "${target_domain}" == *"freemyip.com" ]]; then
+  if [ -n "${FREEMYIP_TOKEN}" ]; then
+    rm_freemyip_txt_record "${target_domain}" "${FREEMYIP_TOKEN}"
+  fi
+
 else
-    bashio::log.debug "Domain $domain: Skipping clean up for *domains..."
+  if [ -n "${DYNU_TOKEN}" ]; then
+    DOMAINID="$(get_dynu_domain_id "${target_domain}" "${DYNU_TOKEN}")"
+    if [ $? -eq 0 ] && [ -n "${DOMAINID}" ]; then
+      rm_dynu_txt_records "${target_domain}" "${DYNU_TOKEN}" "${DOMAINID}"
+    else
+      log_warning "Domain ${domain}: Skipping DynuDNS TXT cleanup (could not resolve domain ID)."
+    fi
+  fi
 fi

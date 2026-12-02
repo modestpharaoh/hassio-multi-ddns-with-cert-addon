@@ -1,48 +1,56 @@
-#!/usr/bin/env bashio
+#!/usr/bin/env bash
+# shellcheck shell=bash
 
-source /api_lib.sh
+set -u
+exec 3>&1
 
-# bashio::log.level "debug"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=/api_lib.sh
+source "${SCRIPT_DIR%/}/api_lib.sh"
 
-# This script is called during the authentication phase to create the DNS TXT record.
+set +e
 
-DUCKDNS_TOKEN=${Duck_Token}
-DYNU_TOKEN=${Dynu_Token}
-FREEMYIP_TOKEN=${Freemyip_Token}
-domain="$CERTBOT_DOMAIN"
-TXT_NAME="_acme-challenge"
-TXT_VALUE="$CERTBOT_VALIDATION"
+DUCKDNS_TOKEN="${Duck_Token:-}"
+DYNU_TOKEN="${Dynu_Token:-}"
+FREEMYIP_TOKEN="${Freemyip_Token:-}"
 
-bashio::log.debug "Domain $domain: TXT record challenge: ${TXT_VALUE}"
+# Strip leading wildcard prefix defensively (Certbot already omits "*." in CERTBOT_DOMAIN)
+raw_certbot_domain="${CERTBOT_DOMAIN:-}"
+domain="${raw_certbot_domain#\*.}"
+target_domain="$(resolve_alias_target "${domain}")"
+TXT_VALUE="${CERTBOT_VALIDATION:-}"
 
-if [[ $domain != *"*."* ]]; then
-    if [[ $domain == *"duckdns.org" ]]; then
-        bashio::log.debug "Domain $domain: DuckDNS deploy challenge..."
+log_info "DNS-01 auth hook: deploying _acme-challenge TXT record for ${domain} (provider target: ${target_domain})"
 
-        # Remove old TXT record from DuckDNS. However this is not necessary, as it will be always override!
-        rm_duck_txt_record "$domain" "$DUCKDNS_TOKEN"
+if [[ "${target_domain}" == *"duckdns.org" ]]; then
+  if [ -z "${DUCKDNS_TOKEN}" ]; then
+    log_error "Domain ${domain}: duck_token is not configured; cannot deploy DuckDNS challenge!"
+    exit 1
+  fi
+  deploy_duck_txt_record "${target_domain}" "${DUCKDNS_TOKEN}" "${TXT_VALUE}" "${domain}"
+  exit $?
 
-        deploy_duck_txt_record "$domain" "$DUCKDNS_TOKEN" "$TXT_VALUE"
-    elif [[ $domain == *"freemyip.com" ]]; then
-        bashio::log.debug "Domain $domain: FreeMyIP deploy challenge..."
-        deploy_freemyip_txt_record "$domain" "$FREEMYIP_TOKEN" "$TXT_VALUE"
-    else
-        bashio::log.debug "Domain $domain: DynuDNS deploy challenge..."
-        
-        # Getting the Dynu DNS domain IDs
-        DOMAINID=$(get_dynu_domain_id $domain $DYNU_TOKEN)
-        if [ $? -eq 0 ]; then
-            # Deleting any left over TXT records for the Dynu domain
-            rm_dynu_txt_records "$domain" "$DYNU_TOKEN" "$DOMAINID"
+elif [[ "${target_domain}" == *"freemyip.com" ]]; then
+  if [ -z "${FREEMYIP_TOKEN}" ]; then
+    log_error "Domain ${domain}: freemyip_token is not configured; cannot deploy FreeMyIP challenge!"
+    exit 1
+  fi
+  deploy_freemyip_txt_record "${target_domain}" "${FREEMYIP_TOKEN}" "${TXT_VALUE}" "${domain}"
+  exit $?
 
-            # Deploy the TXT record challenge for the Dynu domain
-            deploy_dynu_txt_record "$domain" "$DYNU_TOKEN" "$TXT_VALUE" "$DOMAINID"
-        else
-            bashio::log.warning "Domain $domain: Can't deploy TXT DNS records without the domain ID!!!!"
-        fi
-    fi
 else
-    bashio::log.debug "Domain $domain: Skipping challenge for * domains..."
-    bashio::log.debug "Wait for 60 sec"
-    sleep 60
+  if [ -z "${DYNU_TOKEN}" ]; then
+    log_error "Domain ${domain}: dynu_token is not configured; cannot deploy DynuDNS challenge!"
+    exit 1
+  fi
+
+  DOMAINID="$(get_dynu_domain_id "${target_domain}" "${DYNU_TOKEN}")"
+  if [ $? -eq 0 ] && [ -n "${DOMAINID}" ]; then
+    rm_dynu_txt_records "${target_domain}" "${DYNU_TOKEN}" "${DOMAINID}"
+    deploy_dynu_txt_record "${target_domain}" "${DYNU_TOKEN}" "${TXT_VALUE}" "${DOMAINID}" "${domain}"
+    exit $?
+  else
+    log_error "Domain ${domain}: Cannot deploy DynuDNS TXT record without a valid domain ID!"
+    exit 1
+  fi
 fi

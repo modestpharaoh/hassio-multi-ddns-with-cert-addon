@@ -1,28 +1,37 @@
-# Home Assistant Add-on: Multi DDNS with cert
+# Home Assistant Add-on: Multi-DDNS with Cert
 
-![Multi DDNS Logo](./multi-ddns-with-cert/logo.png)
+<p align="center">
+  <img src="./logo.png" alt="Multi-DDNS with Cert Logo" width="200" />
+</p>
 
-This repository contains the **Multi DDNS with cert** add-on for Home Assistant.
+![Supports aarch64 Architecture][aarch64-shield]
+![Supports amd64 Architecture][amd64-shield]
 
-![Supports aarch64 Architecture][aarch64-shield] ![Supports amd64 Architecture][amd64-shield] ![Supports armhf Architecture][armhf-shield] ![Supports i386 Architecture][i386-shield]
+Automatically synchronize your public IPv4/IPv6 address across multiple DDNS providers and manage Let's Encrypt SSL certificates (including wildcards and custom aliases) for Home Assistant.
 
-## About
+## Supported DDNS Providers
 
-The **Multi DDNS with cert** add-on automatically updates multiple DDNS IP addresses and provides integrated HTTPS support via Let's Encrypt. This add-on automatically creates and renews Home Assistant SSL certificates for multiple domains from the supported services.
-
-Currently supported DDNS services:
-- [Duck DNS][duckdns]
-- [Dynu DNS][dynudns]
+- [DuckDNS][duckdns]
+- [DynuDNS][dynudns]
 - [FreeMyIP][freemyip]
+
+## Key Capabilities
+
+- Single Let's Encrypt DNS-01 certificate covering multiple domains and wildcard subdomains across all three providers
+- Persistent ACME account storage under `/data/letsencrypt`
+- Safe, atomic certificate deployment to `/ssl/` with automatic `.bak` backups
+- Staging mode for rate-limit-free configuration testing
+
+## Documentation
+
+See [DOCS.md](./DOCS.md) for complete setup, configuration options, wildcard/alias instructions, and troubleshooting, and [CHANGELOG.md](./CHANGELOG.md) for release notes.
 
 ## License
 
-All add-ons in this repository are released under the [MIT License](./LICENSE).
+Released under the [MIT License](../LICENSE).
 
 [aarch64-shield]: https://img.shields.io/badge/aarch64-yes-green.svg
 [amd64-shield]: https://img.shields.io/badge/amd64-yes-green.svg
-[armhf-shield]: https://img.shields.io/badge/armhf-yes-green.svg
-[i386-shield]: https://img.shields.io/badge/i386-yes-green.svg
 [dynudns]: https://www.dynu.com
 [duckdns]: https://www.duckdns.org
 [freemyip]: https://freemyip.com

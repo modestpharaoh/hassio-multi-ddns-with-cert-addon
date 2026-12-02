@@ -1,5 +1,5 @@
 {
-  "name": "Multi-DDNS with Certbot Addon Repository",
-  "url": "https://github.com/Modestpharaoh/hassio-multi-ddns-with-cert-addon",
-  "maintainer": "Modestpharaoh"
+  "name": "Multi-DDNS with Certbot Add-on Repository",
+  "url": "https://github.com/modestpharaoh/hassio-multi-ddns-with-cert-addon",
+  "maintainer": "modestpharaoh"
 }

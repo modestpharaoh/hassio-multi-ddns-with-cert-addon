@@ -1,11 +1,21 @@
-ARG BUILD_FROM
-FROM $BUILD_FROM
+ARG BUILD_FROM=ghcr.io/home-assistant/base:3.24
+FROM ${BUILD_FROM}
 
-# Setup base
-RUN apk add --no-cache openssl certbot bind-tools jq
+# Upgrade base packages and install runtime dependencies
+RUN apk --no-cache upgrade \
+    && apk add --no-cache \
+      bind-tools \
+      certbot \
+      jq \
+      openssl
 
-# Copy data
+# Copy add-on scripts
 COPY app/*.sh /
-RUN chmod 755 /*.sh
+RUN chmod a+x \
+    /run.sh \
+    /api_lib.sh \
+    /auth_script.sh \
+    /cleanup_script.sh \
+    /deploy_hook.sh
 
 CMD [ "/run.sh" ]
