@@ -19,7 +19,7 @@ Keep multiple Dynamic DNS hostnames synchronized with your public IPv4/IPv6 addr
 - **Resilient Certificate Renewal:** Tracks per-provider health (with local WAN-outage protection), gracefully excludes failing providers' domains/wildcards/aliases under `grace_then_skip` so HTTPS never expires due to a single provider outage, and auto-heals once the provider recovers.
 - **Zero-Supervisor-Permission MQTT Observability:** Optional `paho-mqtt` sidecar connects directly to `core-mosquitto` over the HA Docker network (`hassio_api: false`, `homeassistant_api: false`), exposing read-only Device Discovery sensors with LWT availability and diff-before-publish caching (zero HA Recorder DB spam).
 - **Strict Admin-Only MQTT Commands:** Trigger on-demand certificate renewal or DDNS updates via admin-only `mqtt.publish` protected by a constant-time `command_token`, retained-message replay defense, `flock` mutex, cooldown, and a 7-day rolling issuance budget.
-- **Persistent ACME State & Safe Atomic Deployment:** Stores Certbot state in `/data/letsencrypt`, verifies DNS-01 propagation across `8.8.8.8`, `1.1.1.1`, and authoritative nameservers, and deploys `/ssl/` certificates atomically with `.bak` self-healing.
+- **Persistent ACME State & Safe Atomic Deployment:** Stores Certbot state in `/data/letsencrypt`, verifies DNS-01 propagation in a single batched pass across each provider's authoritative nameservers (preventing ACME idle keep-alive drops), retries once on transient ACME socket disconnects, and deploys `/ssl/` certificates atomically with `.bak` self-healing.
 
 ## Supported Providers
 

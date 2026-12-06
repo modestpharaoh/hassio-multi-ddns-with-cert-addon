@@ -7,7 +7,7 @@ export __BASHIO_LOG_TIMESTAMP="%y-%m-%d %T"
 # Ensure bashio's internal numeric LOG_LEVEL env var is never polluted by a string value
 unset LOG_LEVEL
 
-ADDON_VERSION="4.0.1"
+ADDON_VERSION="4.0.2"
 ADDON_LOG_LEVEL="info"
 if bashio::config.has_value 'log_level'; then
   ADDON_LOG_LEVEL="$(bashio::config 'log_level')"
@@ -37,12 +37,14 @@ CERT_DIR="/ssl"
 IPC_DIR="/run/addon"
 CMD_FIFO="${IPC_DIR}/cmd.fifo"
 RENEW_LOCK_FILE="${IPC_DIR}/renew.lock"
+AUTH_CHALLENGE_QUEUE="${IPC_DIR}/auth_challenges.queue"
 
 # Renewal intervals (seconds)
 RENEW_CHECK_INTERVAL=43200      # 12 hours when healthy
 RENEW_RETRY_INTERVAL=10800      # 3 hours after a failure
 RECOVERY_EXPAND_COOLDOWN=21600  # 6 hours anti-flapping cooldown for auto-healing expansion
 WILDCARD_EXPAND_DELAY=120       # 2 minutes for DNS TTL expiry before wildcard challenge
+CERTBOT_TRANSIENT_RETRY_DELAY=20 # Delay before a single retry on transient ACME socket drop
 PROD_WEEKLY_BUDGET=3            # Safety margin below Let's Encrypt's 5/week duplicate limit
 
 LE_UPDATE=0
@@ -121,7 +123,7 @@ export Dynu_Token="${DYNU_TOKEN}"
 export Freemyip_Token="${FREEMYIP_TOKEN}"
 export Duck_Token="${DUCK_TOKEN}"
 export LE_DIR CERT_DIR CERTFILE KEYFILE CERT_NAME
-export STATE_FILE RENEWAL_HISTORY_FILE OPTIONS_FILE CMD_FIFO RENEW_LOCK_FILE
+export STATE_FILE RENEWAL_HISTORY_FILE OPTIONS_FILE CMD_FIFO RENEW_LOCK_FILE IPC_DIR AUTH_CHALLENGE_QUEUE
 
 bashio::log.debug "Dynu Token: $([ -n "${Dynu_Token}" ] && echo "configured" || echo "not configured")"
 bashio::log.debug "FreeMyIP Token: $([ -n "${Freemyip_Token}" ] && echo "configured" || echo "not configured")"
@@ -454,6 +456,58 @@ function sync_cert_state() {
     "${last_success}"
 }
 
+# Detect transient ACME transport/socket disconnects in Certbot's latest log
+# (never retries ACME rate-limit, authorization, or DNS validation errors).
+function is_transient_certbot_error() {
+  local log_file="${LE_LOGS_DIR}/letsencrypt.log"
+  [ -f "${log_file}" ] || return 1
+
+  if grep -qE 'acme:error:(rateLimited|unauthorized|dns|invalidContact|rejectedIdentifier)' "${log_file}" 2>/dev/null; then
+    return 1
+  fi
+
+  if grep -qE 'RemoteDisconnected|Connection aborted|ConnectionResetError|ReadTimeout|SSLEOFError|requests\.exceptions\.ConnectionError' "${log_file}" 2>/dev/null; then
+    return 0
+  fi
+
+  return 1
+}
+
+# Invoke certbot with clean auth-queue lifecycle and a single automatic retry
+# on transient ACME transport drops (e.g., idle keep-alive RemoteDisconnected).
+function run_certbot_cmd() {
+  local attempt=1
+  local max_attempts=2
+  local retry_delay="${CERTBOT_TRANSIENT_RETRY_DELAY:-20}"
+  local queue_file="${AUTH_CHALLENGE_QUEUE:-}"
+  local rc=0
+
+  while [ "${attempt}" -le "${max_attempts}" ]; do
+    [ -n "${queue_file}" ] && rm -f "${queue_file}"
+    if certbot "$@"; then
+      rc=0
+    else
+      rc=$?
+    fi
+    [ -n "${queue_file}" ] && rm -f "${queue_file}"
+
+    if [ "${rc}" -eq 0 ]; then
+      return 0
+    fi
+
+    if [ "${attempt}" -lt "${max_attempts}" ] && is_transient_certbot_error; then
+      bashio::log.warning "Certbot failed due to a transient ACME connection error (exit code ${rc}); retrying once in ${retry_delay}s..."
+      sleep "${retry_delay}"
+      attempt=$((attempt + 1))
+      continue
+    fi
+
+    return "${rc}"
+  done
+
+  return "${rc}"
+}
+
 # Run Certbot for the currently populated effective_*_args arrays
 function run_certbot_for_effective_domains() {
   local certbot_common_args=(
@@ -489,7 +543,7 @@ function run_certbot_for_effective_domains() {
   # Case 1: Only base domains OR only wildcard domains -> single Certbot run
   if [ "${has_wildcards}" = false ] || [ "${#effective_main_domain_args[@]}" -eq 0 ]; then
     bashio::log.info "Requesting certificate for domains: ${effective_domains_array[*]}"
-    certbot "${certbot_common_args[@]}" \
+    run_certbot_cmd "${certbot_common_args[@]}" \
       --force-renewal \
       --deploy-hook /deploy_hook.sh \
       "${effective_domain_args[@]}"
@@ -498,7 +552,7 @@ function run_certbot_for_effective_domains() {
 
   # Case 2: Both base domains and wildcards -> two-step issuance
   bashio::log.info "Step 1/2: Requesting certificate for base domains: ${effective_main_domains_array[*]}"
-  certbot "${certbot_common_args[@]}" \
+  run_certbot_cmd "${certbot_common_args[@]}" \
     --force-renewal \
     "${effective_main_domain_args[@]}"
   local step1_exit=$?
@@ -512,7 +566,7 @@ function run_certbot_for_effective_domains() {
   sleep "${WILDCARD_EXPAND_DELAY}"
 
   bashio::log.info "Step 2/2: Expanding certificate to include wildcard domains: ${effective_domains_array[*]}"
-  certbot "${certbot_common_args[@]}" \
+  run_certbot_cmd "${certbot_common_args[@]}" \
     --expand \
     --force-renewal \
     --deploy-hook /deploy_hook.sh \

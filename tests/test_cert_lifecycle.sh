@@ -70,6 +70,7 @@ rm -f "${TMPDIR}/ssl/privkey.pem"
   RENEWAL_HISTORY_FILE="${TMPDIR}/data/renewal_history.json"
   OPTIONS_FILE="${TMPDIR}/options.json"
   RENEW_LOCK_FILE="${TMPDIR}/run/renew.lock"
+  AUTH_CHALLENGE_QUEUE="${TMPDIR}/run/auth_challenges.queue"
   CERT_NAME="hass-cert"
   STAGING=false
   LE_EMAIL=""
@@ -79,6 +80,7 @@ rm -f "${TMPDIR}/ssl/privkey.pem"
   PROVIDER_RECOVERY_THRESHOLD=3
   PROD_WEEKLY_BUDGET=3
   WILDCARD_EXPAND_DELAY=0
+  CERTBOT_TRANSIENT_RETRY_DELAY=0
   LE_UPDATE=0
   LE_UPDATE_SUCCESS=false
   MQTT_BRIDGE_PID=""
@@ -173,6 +175,35 @@ rm -f "${TMPDIR}/ssl/privkey.pem"
   test "${certbot_invocations}" -eq 0
   test -f "${CERT_DIR}/${CERTFILE}"
   test -f "${CERT_DIR}/${KEYFILE}"
+
+  # Verify transient ACME RemoteDisconnected triggers a single retry and succeeds
+  mkdir -p "${LE_LOGS_DIR}"
+  certbot_invocations=0
+  certbot() {
+    certbot_invocations=$((certbot_invocations + 1))
+    if [ "${certbot_invocations}" -eq 1 ]; then
+      printf "requests.exceptions.ConnectionError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))\n" > "${LE_LOGS_DIR}/letsencrypt.log"
+      return 1
+    fi
+    : > "${LE_LOGS_DIR}/letsencrypt.log"
+    return 0
+  }
+  run_certbot_cmd certonly --dry-run
+  test "${certbot_invocations}" -eq 2
+
+  # Verify ACME rate-limit errors are NEVER retried
+  certbot_invocations=0
+  certbot() {
+    certbot_invocations=$((certbot_invocations + 1))
+    printf "urn:ietf:params:acme:error:rateLimited :: too many certificates\n" > "${LE_LOGS_DIR}/letsencrypt.log"
+    return 1
+  }
+  set +e
+  run_certbot_cmd certonly --dry-run
+  rc=$?
+  set -e
+  test "${rc}" -ne 0
+  test "${certbot_invocations}" -eq 1
 )
 
 echo "PASS: test_cert_lifecycle.sh"

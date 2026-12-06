@@ -5,7 +5,7 @@
 # degraded-domain filtering, and 7-day Certbot issuance budget helpers.
 # Pure Bash + jq (zero bashio dependency so it is fully unit-testable).
 
-ADDON_VERSION="${ADDON_VERSION:-4.0.1}"
+ADDON_VERSION="${ADDON_VERSION:-4.0.2}"
 STATE_FILE="${STATE_FILE:-/data/state.json}"
 RENEWAL_HISTORY_FILE="${RENEWAL_HISTORY_FILE:-/data/renewal_history.json}"
 OPTIONS_FILE="${OPTIONS_FILE:-/data/options.json}"

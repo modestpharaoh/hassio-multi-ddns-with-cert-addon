@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.0.2
+- **Authoritative-Only Batched DNS-01 Verification:** Removed `1.1.1.1` and `8.8.8.8` from DNS-01 TXT polling (verifying directly against each provider's authoritative nameservers with sticky per-NS tracking and `+time=3 +tries=2` retries) and batched multi-domain verification via `CERTBOT_REMAINING_CHALLENGES` into a single 15s initial delay + 30s settle window, eliminating multi-minute idle periods that caused Let's Encrypt ACME `RemoteDisconnected` errors.
+- **Transient ACME Disconnect Auto-Retry:** Automatically retries Certbot once after 20 seconds when `/data/letsencrypt/logs/letsencrypt.log` indicates a transient transport drop (`RemoteDisconnected`, `Connection aborted`, `ConnectionResetError`, `ReadTimeout`, `SSLEOFError`), while never retrying ACME rate-limit, authorization, or DNS validation errors.
+
 ## 4.0.1
 - **30-Minute DDNS Heartbeat Default:** Lowered default `ddns_heartbeat_seconds` from `21600` (6 hours) to `1800` (30 minutes) for faster provider outage detection.
 - **Live DNS Drift Detection (`dig`):** Added per-cycle `domain_ip_drifted` `A`/`AAAA` check (`1.1.1.1` / `8.8.8.8` / system DNS) so any domain whose live DNS record drifts from your public IP is repaired immediately.

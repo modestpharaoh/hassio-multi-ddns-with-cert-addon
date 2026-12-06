@@ -1,6 +1,6 @@
 # Architecture Overview
 
-**Multi-DDNS-with-cert** (`v4.0.1`) is a Home Assistant add-on built on `ghcr.io/home-assistant/base:3.24` (Alpine 3.24, 64-bit `aarch64` / `amd64`) that synchronizes Dynamic DNS records across **DuckDNS**, **DynuDNS**, and **FreeMyIP**, manages unified **Let's Encrypt** DNS-01 SSL certificates (including wildcards and custom CNAME aliases), and optionally exposes read-only health sensors and strict admin-only controls via **MQTT** without requiring Supervisor or Home Assistant Core API permissions.
+**Multi-DDNS-with-cert** (`v4.0.2`) is a Home Assistant add-on built on `ghcr.io/home-assistant/base:3.24` (Alpine 3.24, 64-bit `aarch64` / `amd64`) that synchronizes Dynamic DNS records across **DuckDNS**, **DynuDNS**, and **FreeMyIP**, manages unified **Let's Encrypt** DNS-01 SSL certificates (including wildcards and custom CNAME aliases), and optionally exposes read-only health sensors and strict admin-only controls via **MQTT** without requiring Supervisor or Home Assistant Core API permissions.
 
 ---
 
@@ -40,7 +40,7 @@ flowchart LR
 
     subgraph External["External Internet"]
         PROVIDERS["DuckDNS / DynuDNS / FreeMyIP APIs"]
-        DNS["Public & Authoritative DNS<br/>8.8.8.8 · 1.1.1.1 · ns1..nsN"]
+        DNS["Authoritative Provider DNS<br/>ns1..nsN (per provider)"]
         LE["Let's Encrypt ACME v2"]
     end
 
@@ -63,8 +63,8 @@ flowchart LR
 | :--- | :--- | :--- |
 | `app/run.sh` | `with-contenv bashio` | Main service entrypoint: reads `/data/options.json`, manages public IP detection, smart DDNS scheduling, `stat`-cached certificate inspection, resilient Certbot orchestration, FIFO IPC wakeup, and optional `mqtt_bridge.py` supervision. |
 | `app/state_lib.sh` | Pure `bash` + `jq` | Provider health state machine, WAN-outage protection, token/query-string redaction, coordinated domain/wildcard/alias exclusion, write-on-change `/data/state.json` persistence, and 7-day rolling issuance budget (`/data/renewal_history.json`). |
-| `app/api_lib.sh` | Pure `bash` + `dig`/`curl`/`jq` | Provider API wrappers (DuckDNS, DynuDNS, FreeMyIP), alias resolution, multi-server DNS-01 propagation quorum (`8.8.8.8`, `1.1.1.1`, and authoritative NSs), and dual-mode logging over FD 3. |
-| `app/auth_script.sh` | Pure `bash` | Certbot `--manual-auth-hook`: publishes `_acme-challenge` TXT record and blocks until full DNS quorum + 45s anycast settle completes. |
+| `app/api_lib.sh` | Pure `bash` + `dig`/`curl`/`jq` | Provider API wrappers (DuckDNS, DynuDNS, FreeMyIP), alias resolution, batched authoritative-only DNS-01 propagation quorum (sticky per-NS tracking), live DDNS drift check, and dual-mode logging over FD 3. |
+| `app/auth_script.sh` | Pure `bash` | Certbot `--manual-auth-hook`: publishes `_acme-challenge` TXT records immediately and, on the final challenge (`CERTBOT_REMAINING_CHALLENGES=0`), verifies all queued domains together across their authoritative NS + single 30s settle wait. |
 | `app/cleanup_script.sh` | Pure `bash` | Certbot `--manual-cleanup-hook`: clears `_acme-challenge` TXT records cleanly (`txt=null` for FreeMyIP, `_acme-challenge`-only for DynuDNS, `clear=true` for DuckDNS). |
 | `app/deploy_hook.sh` | Pure `bash` | Certbot `--deploy-hook`: backs up existing `/ssl/` files (`cp -f` → `.bak`) and atomically installs dereferenced (`cp -fL` → `mv -f`) certificate and key files. |
 | `app/mqtt_bridge.py` | Python 3 (`py3-paho-mqtt`) | Persistent MQTT client with LWT (`online`/`offline`), Home Assistant Device Discovery, diff-before-publish caching, HA birth-message handling, and Strict Admin-Only command validation over `/run/addon/cmd.fifo`. |
@@ -94,21 +94,22 @@ sequenceDiagram
     participant Run as run.sh
     participant CB as Certbot
     participant Hook as auth_script.sh / api_lib.sh
-    participant DNS as 8.8.8.8 + 1.1.1.1 + Auth NS
+    participant DNS as Authoritative Provider NS
     participant LE as Let's Encrypt
     participant Deploy as deploy_hook.sh
 
     Run->>CB: Step 1/2: Base domains only (--force-renewal, no deploy hook)
     CB->>Hook: --manual-auth-hook (per base domain)
-    Hook->>Hook: Publish TXT record + sleep 15s (anti-negative-cache)
-    Hook->>DNS: Poll until ALL resolvers + authoritative NS match
-    Hook->>Hook: Sleep 45s (global anycast NS sync)
+    Hook->>Hook: Publish TXT record; queue while CERTBOT_REMAINING_CHALLENGES > 0
+    Hook->>Hook: On final challenge: sleep 15s (anti-negative-cache)
+    Hook->>DNS: Sticky-poll authoritative NS for all queued base domains
+    Hook->>Hook: Single 30s settle wait (global anycast NS sync)
     CB->>LE: Validate base domains (authorizations cached on account)
     Run->>Run: Sleep 120s (DNS TTL expiry)
     Run->>CB: Step 2/2: Base + Wildcards (--expand --deploy-hook)
     Note over CB,LE: Base authorizations reused; only wildcard challenges run!
     CB->>Hook: --manual-auth-hook (per wildcard)
-    Hook->>DNS: Full quorum + 45s settle
+    Hook->>DNS: Batched authoritative NS quorum + single 30s settle
     CB->>LE: Validate wildcards & issue full SAN cert
     CB->>Deploy: --deploy-hook (RENEWED_LINEAGE)
     Deploy->>Deploy: Backup live /ssl/*.bak + atomic cp -fL / mv -f

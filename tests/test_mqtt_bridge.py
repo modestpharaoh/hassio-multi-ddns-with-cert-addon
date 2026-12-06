@@ -84,7 +84,7 @@ def _make_bridge(tmp_path: Path, mqtt_overrides: dict[str, Any] | None = None, s
     _write_json(
         state_path,
         {
-            "version": "4.0.1",
+            "version": "4.0.2",
             "addon_status": "idle",
             "network": {"ipv4": "203.0.113.10", "ipv6": "", "wan_ok": True},
             "providers": {
@@ -130,7 +130,7 @@ def _make_bridge(tmp_path: Path, mqtt_overrides: dict[str, Any] | None = None, s
         history_path=hist_path,
         fifo_path=fifo_path,
         lock_path=lock_path,
-        version="4.0.1",
+        version="4.0.2",
         client_factory=factory,
         now_fn=lambda: clock["now"],
     )
@@ -142,7 +142,7 @@ def _make_bridge(tmp_path: Path, mqtt_overrides: dict[str, Any] | None = None, s
 def test_discovery_payload_is_strictly_read_only_no_buttons() -> None:
     payload = mqtt_bridge.build_device_discovery_payload(
         base_topic="multi_ddns_cert",
-        version="4.0.1",
+        version="4.0.2",
         providers=["duckdns", "dynu", "freemyip"],
     )
     assert payload["avty_t"] == "multi_ddns_cert/status"

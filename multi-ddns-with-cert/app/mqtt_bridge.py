@@ -282,7 +282,7 @@ class MqttBridge:
         history_path: Path = Path("/data/renewal_history.json"),
         fifo_path: Path = Path("/run/addon/cmd.fifo"),
         lock_path: Path = Path("/run/addon/renew.lock"),
-        version: str = "4.0.1",
+        version: str = "4.0.2",
         client_factory: Optional[Callable[[str], Any]] = None,
         now_fn: Callable[[], float] = time.time,
     ) -> None:
@@ -639,7 +639,7 @@ def main() -> int:
         history_path=Path(os.environ.get("RENEWAL_HISTORY_FILE", "/data/renewal_history.json")),
         fifo_path=Path(os.environ.get("CMD_FIFO", "/run/addon/cmd.fifo")),
         lock_path=Path(os.environ.get("RENEW_LOCK_FILE", "/run/addon/renew.lock")),
-        version=os.environ.get("ADDON_VERSION", "4.0.1"),
+        version=os.environ.get("ADDON_VERSION", "4.0.2"),
     )
     return bridge.run_forever()
 
