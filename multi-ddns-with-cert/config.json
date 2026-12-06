@@ -1,6 +1,6 @@
 {
   "name": "Multi-DDNS-with-cert",
-  "version": "4.0.2",
+  "version": "4.0.0",
   "slug": "multiddnswithcert",
   "description": "Free Dynamic DNS via DuckDNS, DynuDNS, and FreeMyIP with resilient Let's Encrypt SSL certificates and optional MQTT observability",
   "url": "https://github.com/modestpharaoh/hassio-multi-ddns-with-cert-addon",

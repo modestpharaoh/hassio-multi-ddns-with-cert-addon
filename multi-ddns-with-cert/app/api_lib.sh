@@ -59,14 +59,61 @@ function log_error() {
   fi
 }
 
+# Execute curl reading sensitive URL and/or headers from stdin (-K -) so API tokens
+# and keys are never exposed in process arguments (ps aux / /proc/<pid>/cmdline).
+# Usage: curl_secret_cfg "$timeout_sec" "$url" ["$extra_header"] [-- extra curl args...]
+function curl_secret_cfg() {
+  local timeout_s="$1"
+  local url="$2"
+  local extra_hdr="${3:-}"
+  shift $(( $# >= 3 ? 3 : $# ))
+
+  local escaped_url="${url//\\/\\\\}"
+  escaped_url="${escaped_url//\"/\\\"}"
+
+  if [ -n "${extra_hdr}" ]; then
+    local escaped_hdr="${extra_hdr//\\/\\\\}"
+    escaped_hdr="${escaped_hdr//\"/\\\"}"
+    printf 'url = "%s"\nheader = "%s"\n' "${escaped_url}" "${escaped_hdr}" \
+      | curl -s -f -m "${timeout_s}" "$@" -K -
+  else
+    printf 'url = "%s"\n' "${escaped_url}" \
+      | curl -s -f -m "${timeout_s}" "$@" -K -
+  fi
+}
+
+# Validate IPv4 dotted-quad address (0-255 per octet)
+function is_valid_ipv4() {
+  local ip="${1:-}"
+  [[ "${ip}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  local IFS='.'
+  local -a octets=()
+  read -r -a octets <<< "${ip}"
+  local o
+  for o in "${octets[@]}"; do
+    [ "${o}" -le 255 ] 2>/dev/null || return 1
+  done
+  return 0
+}
+
+# Validate IPv6 address format (hex digits & colons, max 45 chars)
+function is_valid_ipv6() {
+  local ip="${1:-}"
+  [ "${#ip}" -ge 2 ] && [ "${#ip}" -le 45 ] || return 1
+  [[ "${ip}" == *:* ]] || return 1
+  [[ "${ip}" =~ ^[0-9A-Fa-f:.]+$ ]] || return 1
+  return 0
+}
+
 # Resolve an alias domain (from /data/options.json) to its backing DDNS domain.
 # Returns the original domain if no alias mapping exists.
 function resolve_alias_target() {
   local domain="$1"
   local target=""
+  local opts_file="${OPTIONS_FILE:-/data/options.json}"
 
-  if [ -f /data/options.json ]; then
-    target="$(jq -r --arg dom "${domain}" '.aliases[]? | select(.domain == $dom) | .alias // empty' /data/options.json 2>/dev/null | head -n 1)"
+  if [ -f "${opts_file}" ]; then
+    target="$(jq -r --arg dom "${domain}" '.aliases[]? | select(.domain == $dom) | .alias // empty' "${opts_file}" 2>/dev/null | head -n 1)"
   fi
 
   if [ -n "${target}" ]; then
@@ -87,9 +134,8 @@ function get_dynu_domain_id() {
 
   for ((i = 1; i <= repeat_count; i++)); do
     log_debug "Domain ${domain}: Attempt #${i}: Querying Dynu API for domain list..."
-    if resp="$(curl -s -f -m 20 -X GET "https://api.dynu.com/v2/dns" \
-      -H "accept: application/json" \
-      -H "API-Key: ${dynu_token}")"; then
+    if resp="$(curl_secret_cfg 20 "https://api.dynu.com/v2/dns" "API-Key: ${dynu_token}" \
+      -X GET -H "accept: application/json")"; then
       failed=0
       break
     fi
@@ -342,7 +388,7 @@ function deploy_duck_txt_record() {
 
   for ((i = 1; i <= repeat_count; i++)); do
     log_debug "Domain ${domain}: Attempt #${i}: Deploying DuckDNS TXT challenge..."
-    if response="$(curl -s -f -m 15 "https://www.duckdns.org/update?domains=${domain}&token=${duck_token}&txt=${txt_value}&verbose=true")"; then
+    if response="$(curl_secret_cfg 15 "https://www.duckdns.org/update?domains=${domain}&token=${duck_token}&txt=${txt_value}&verbose=true")"; then
       log_debug "Domain ${domain}: DuckDNS TXT update response: ${response}"
       if [[ "${response}" == OK* ]]; then
         failed=0
@@ -372,7 +418,7 @@ function rm_duck_txt_record() {
   local clear_resp
 
   log_debug "Domain ${domain}: Cleaning up DuckDNS TXT record..."
-  clear_resp="$(curl -s -f -m 15 "https://www.duckdns.org/update?domains=${domain}&token=${duck_token}&txt=removed&clear=true" 2>/dev/null || true)"
+  clear_resp="$(curl_secret_cfg 15 "https://www.duckdns.org/update?domains=${domain}&token=${duck_token}&txt=removed&clear=true" "" 2>/dev/null || true)"
   log_debug "Domain ${domain}: Clear DuckDNS TXT response: ${clear_resp}"
   return 0
 }
@@ -395,10 +441,8 @@ function deploy_dynu_txt_record() {
 
   for ((i = 1; i <= repeat_count; i++)); do
     log_debug "Domain ${domain}: Attempt #${i}: Deploying DynuDNS TXT challenge..."
-    if resp="$(curl -s -f -m 15 -X POST "https://api.dynu.com/v2/dns/${domain_id}/record" \
-      -H "API-Key: ${dynu_token}" \
-      -H "Content-Type: application/json" \
-      --data "${payload}")"; then
+    if resp="$(curl_secret_cfg 15 "https://api.dynu.com/v2/dns/${domain_id}/record" "API-Key: ${dynu_token}" \
+      -X POST -H "Content-Type: application/json" --data "${payload}")"; then
       failed=0
       break
     fi
@@ -433,9 +477,8 @@ function rm_dynu_txt_records() {
 
   for ((i = 1; i <= repeat_count; i++)); do
     log_debug "Domain ${domain}: Attempt #${i}: Fetching DynuDNS records..."
-    if raw_resp="$(curl -s -f -m 15 -X GET "https://api.dynu.com/v2/dns/${domain_id}/record" \
-      -H "accept: application/json" \
-      -H "API-Key: ${dynu_token}")"; then
+    if raw_resp="$(curl_secret_cfg 15 "https://api.dynu.com/v2/dns/${domain_id}/record" "API-Key: ${dynu_token}" \
+      -X GET -H "accept: application/json")"; then
       failed=0
       break
     fi
@@ -453,10 +496,10 @@ function rm_dynu_txt_records() {
   log_debug "Domain ${domain}: _acme-challenge TXT record IDs to delete: ${records:-none}"
 
   for record in ${records}; do
+    [[ "${record}" =~ ^[0-9]+$ ]] || continue
     log_debug "Domain ${domain}: Deleting DynuDNS TXT record ID: ${record}"
-    del_resp="$(curl -s -f -m 15 -X DELETE "https://api.dynu.com/v2/dns/${domain_id}/record/${record}" \
-      -H "API-Key: ${dynu_token}" \
-      -H "accept: application/json" 2>/dev/null || true)"
+    del_resp="$(curl_secret_cfg 15 "https://api.dynu.com/v2/dns/${domain_id}/record/${record}" "API-Key: ${dynu_token}" \
+      -X DELETE -H "accept: application/json" 2>/dev/null || true)"
     log_debug "Domain ${domain}: Record ID ${record} delete response: ${del_resp}"
   done
 
@@ -476,7 +519,7 @@ function deploy_freemyip_txt_record() {
 
   for ((i = 1; i <= repeat_count; i++)); do
     log_debug "Domain ${domain}: Attempt #${i}: Deploying FreeMyIP TXT challenge..."
-    if response="$(curl -s -f -m 15 "https://freemyip.com/update?token=${freemyip_token}&domain=${domain}&txt=${txt_value}")"; then
+    if response="$(curl_secret_cfg 15 "https://freemyip.com/update?token=${freemyip_token}&domain=${domain}&txt=${txt_value}")"; then
       log_debug "Domain ${domain}: FreeMyIP TXT update response: ${response}"
       if [[ -n "${response}" && "${response}" != ERROR* ]]; then
         failed=0
@@ -506,7 +549,7 @@ function rm_freemyip_txt_record() {
   local clear_resp
 
   log_debug "Domain ${domain}: Cleaning up FreeMyIP TXT record..."
-  clear_resp="$(curl -s -f -m 15 "https://freemyip.com/update?token=${freemyip_token}&domain=${domain}&txt=null" 2>/dev/null || true)"
+  clear_resp="$(curl_secret_cfg 15 "https://freemyip.com/update?token=${freemyip_token}&domain=${domain}&txt=null" "" 2>/dev/null || true)"
   log_debug "Domain ${domain}: Clear FreeMyIP TXT response: ${clear_resp}"
   return 0
 }

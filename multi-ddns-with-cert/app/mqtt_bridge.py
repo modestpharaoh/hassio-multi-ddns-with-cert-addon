@@ -40,6 +40,8 @@ STAGING_COOLDOWN_SECONDS = 120
 MIN_TOKEN_LENGTH = 8
 MIN_PROD_COOLDOWN_SECONDS = 900
 WEEK_SECONDS = 7 * 24 * 60 * 60
+MAX_MQTT_PAYLOAD_BYTES = 4096
+ALLOWED_CA_CERT_DIR = Path("/ssl")
 
 
 def utc_iso(ts: Optional[float] = None) -> str:
@@ -282,7 +284,7 @@ class MqttBridge:
         history_path: Path = Path("/data/renewal_history.json"),
         fifo_path: Path = Path("/run/addon/cmd.fifo"),
         lock_path: Path = Path("/run/addon/renew.lock"),
-        version: str = "4.0.2",
+        version: str = "4.0.0",
         client_factory: Optional[Callable[[str], Any]] = None,
         now_fn: Callable[[], float] = time.time,
     ) -> None:
@@ -345,6 +347,7 @@ class MqttBridge:
 
         self.client: Any = None
         self.connected: bool = False
+        self._pub_lock = threading.RLock()
         self._last_published: Dict[str, str] = {}
         self._last_discovery_providers: Optional[Tuple[str, ...]] = None
         self._last_force_renew_ts: float = 0.0
@@ -352,15 +355,27 @@ class MqttBridge:
         self._wake_event = threading.Event()
         self._stop_event = threading.Event()
 
+    def _resolve_safe_ca_cert(self) -> Optional[str]:
+        if not self.ca_cert:
+            return None
+        try:
+            candidate = Path(self.ca_cert).resolve(strict=True)
+            allowed_root = ALLOWED_CA_CERT_DIR.resolve(strict=False)
+            if not candidate.is_relative_to(allowed_root) or not candidate.is_file():
+                log_msg("warning", f"Rejected mqtt.ca_cert '{self.ca_cert}' (must be a file inside /ssl/); using system CA bundle.")
+                return None
+            return str(candidate)
+        except OSError:
+            log_msg("warning", f"Configured mqtt.ca_cert '{self.ca_cert}' not found; using system CA bundle.")
+            return None
+
     def _build_client(self) -> Any:
         client = self.client_factory(f"{self.base_topic}_bridge")
         if self.username:
             client.username_pw_set(self.username, self.password or None)
         client.will_set(self.avail_topic, payload="offline", qos=1, retain=True)
         if self.tls:
-            ca_path = self.ca_cert if self.ca_cert and Path(self.ca_cert).is_file() else None
-            if self.ca_cert and ca_path is None:
-                log_msg("warning", f"Configured mqtt.ca_cert '{self.ca_cert}' not found; using system CA bundle.")
+            ca_path = self._resolve_safe_ca_cert()
             client.tls_set(ca_certs=ca_path, cert_reqs=ssl.CERT_NONE if self.tls_insecure else ssl.CERT_REQUIRED)
             if self.tls_insecure:
                 log_msg("warning", "mqtt.tls_insecure is enabled; broker certificate verification is disabled!")
@@ -391,79 +406,91 @@ class MqttBridge:
         log_msg("warning", "Disconnected from MQTT broker; will auto-reconnect.")
 
     def _publish_if_changed(self, topic: str, payload_obj: Any, *, retain: bool = True, qos: int = 1, force: bool = False) -> bool:
-        if not self.connected or self.client is None:
-            return False
-        serialized = json.dumps(payload_obj, sort_keys=True, separators=(",", ":"))
-        if not force and self._last_published.get(topic) == serialized:
-            return False
-        self.client.publish(topic, payload=serialized, qos=qos, retain=retain)
-        self._last_published[topic] = serialized
-        return True
+        with self._pub_lock:
+            if not self.connected or self.client is None:
+                return False
+            serialized = json.dumps(payload_obj, sort_keys=True, separators=(",", ":"))
+            if not force and self._last_published.get(topic) == serialized:
+                return False
+            self.client.publish(topic, payload=serialized, qos=qos, retain=retain)
+            self._last_published[topic] = serialized
+            return True
 
     def publish_discovery(self, providers: List[str], *, force: bool = False) -> bool:
-        if not self.connected or self.client is None:
-            return False
-        prov_tuple = tuple(sorted(set(providers)))
-        if not force and self._last_discovery_providers == prov_tuple:
-            return False
-        payload = build_device_discovery_payload(
-            base_topic=self.base_topic,
-            version=self.version,
-            providers=list(prov_tuple),
-        )
-        serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-        self.client.publish(self.discovery_topic, payload=serialized, qos=1, retain=True)
-        self._last_discovery_providers = prov_tuple
-        log_msg("debug", f"Published HA Device Discovery for providers={list(prov_tuple)}.")
-        return True
+        with self._pub_lock:
+            if not self.connected or self.client is None:
+                return False
+            prov_tuple = tuple(sorted(set(providers)))
+            prev_tuple = self._last_discovery_providers
+            if not force and prev_tuple == prov_tuple:
+                return False
+
+            # Clear retained state topic & cache entries for any removed provider
+            if prev_tuple is not None:
+                for removed_prov in set(prev_tuple) - set(prov_tuple):
+                    stale_topic = f"{self.base_topic}/provider/{removed_prov}"
+                    self._last_published.pop(stale_topic, None)
+                    self.client.publish(stale_topic, payload="", qos=1, retain=True)
+
+            payload = build_device_discovery_payload(
+                base_topic=self.base_topic,
+                version=self.version,
+                providers=list(prov_tuple),
+            )
+            serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+            self.client.publish(self.discovery_topic, payload=serialized, qos=1, retain=True)
+            self._last_discovery_providers = prov_tuple
+            log_msg("debug", f"Published HA Device Discovery for providers={list(prov_tuple)}.")
+            return True
 
     def publish_state(self, *, force: bool = False) -> None:
-        if not self.connected or self.client is None:
-            return
-        state = load_json_file(self.state_path, None)
-        if not isinstance(state, dict):
-            return
+        with self._pub_lock:
+            if not self.connected or self.client is None:
+                return
+            state = load_json_file(self.state_path, None)
+            if not isinstance(state, dict):
+                return
 
-        providers_dict = state.get("providers") if isinstance(state.get("providers"), dict) else {}
-        self.publish_discovery(list(providers_dict.keys()), force=force)
+            providers_dict = state.get("providers") if isinstance(state.get("providers"), dict) else {}
+            self.publish_discovery(list(providers_dict.keys()), force=force)
 
-        network = state.get("network") if isinstance(state.get("network"), dict) else {}
-        core_payload = {
-            "addon_status": state.get("addon_status", "idle"),
-            "ipv4": network.get("ipv4", ""),
-            "ipv6": network.get("ipv6", ""),
-            "wan_ok": bool(network.get("wan_ok", True)),
-        }
-        self._publish_if_changed(f"{self.base_topic}/state", core_payload, force=force)
-
-        for prov, pdata in providers_dict.items():
-            if not isinstance(pdata, dict):
-                continue
-            prov_payload = {
-                "status": pdata.get("status", "healthy"),
-                "consecutive_failures": int(pdata.get("consecutive_failures", 0)),
-                "last_change": pdata.get("last_change"),
-                "last_error": pdata.get("last_error", ""),
-                "domains": pdata.get("domains", []),
+            network = state.get("network") if isinstance(state.get("network"), dict) else {}
+            core_payload = {
+                "addon_status": state.get("addon_status", "idle"),
+                "ipv4": network.get("ipv4", ""),
+                "ipv6": network.get("ipv6", ""),
+                "wan_ok": bool(network.get("wan_ok", True)),
             }
-            self._publish_if_changed(f"{self.base_topic}/provider/{prov}", prov_payload, force=force)
+            self._publish_if_changed(f"{self.base_topic}/state", core_payload, force=force)
 
-        cert = state.get("certificate") if isinstance(state.get("certificate"), dict) else {}
-        cert_payload = {
-            "status": cert.get("status", "missing"),
-            "staging": bool(cert.get("staging", False)),
-            "expires_at": cert.get("expires_at"),
-            "days_remaining": cert.get("days_remaining"),
-            "domains_in_cert": cert.get("domains_in_cert", []),
-            "excluded_domains": cert.get("excluded_domains", []),
-            "last_renewal_success": cert.get("last_renewal_success"),
-            "last_renewal_result": cert.get("last_renewal_result", "none"),
-        }
-        self._publish_if_changed(f"{self.base_topic}/certificate", cert_payload, force=force)
+            for prov, pdata in providers_dict.items():
+                if not isinstance(pdata, dict):
+                    continue
+                prov_payload = {
+                    "status": pdata.get("status", "healthy"),
+                    "consecutive_failures": int(pdata.get("consecutive_failures", 0)),
+                    "last_change": pdata.get("last_change"),
+                    "last_error": pdata.get("last_error", ""),
+                    "domains": pdata.get("domains", []),
+                }
+                self._publish_if_changed(f"{self.base_topic}/provider/{prov}", prov_payload, force=force)
 
-        last_cmd = state.get("last_command") if isinstance(state.get("last_command"), dict) else None
-        if last_cmd and last_cmd.get("command") not in (None, "none"):
-            self._publish_if_changed(self.cmd_result_topic, last_cmd, retain=False, force=force)
+            cert = state.get("certificate") if isinstance(state.get("certificate"), dict) else {}
+            cert_payload = {
+                "status": cert.get("status", "missing"),
+                "staging": bool(cert.get("staging", False)),
+                "expires_at": cert.get("expires_at"),
+                "days_remaining": cert.get("days_remaining"),
+                "domains_in_cert": cert.get("domains_in_cert", []),
+                "excluded_domains": cert.get("excluded_domains", []),
+                "last_renewal_success": cert.get("last_renewal_success"),
+                "last_renewal_result": cert.get("last_renewal_result", "none"),
+            }
+            self._publish_if_changed(f"{self.base_topic}/certificate", cert_payload, force=force)
+
+            last_cmd = state.get("last_command") if isinstance(state.get("last_command"), dict) else None
+            if last_cmd and last_cmd.get("command") not in (None, "none"):
+                self._publish_if_changed(self.cmd_result_topic, last_cmd, retain=False, force=force)
 
     def _publish_command_result(self, command: str, status: str, reason: str) -> None:
         if not self.connected or self.client is None:
@@ -509,6 +536,10 @@ class MqttBridge:
 
         Returns (status, reason) for logging & deterministic unit testing.
         """
+        if len(payload_bytes) > MAX_MQTT_PAYLOAD_BYTES:
+            log_msg("warning", f"Dropping oversized MQTT payload ({len(payload_bytes)} bytes) on {topic}.")
+            return ("rejected_oversized", "Payload exceeds size limit")
+
         payload = payload_bytes.decode("utf-8", errors="replace").strip()
 
         # Home Assistant birth message -> re-publish discovery and latest state
@@ -639,7 +670,7 @@ def main() -> int:
         history_path=Path(os.environ.get("RENEWAL_HISTORY_FILE", "/data/renewal_history.json")),
         fifo_path=Path(os.environ.get("CMD_FIFO", "/run/addon/cmd.fifo")),
         lock_path=Path(os.environ.get("RENEW_LOCK_FILE", "/run/addon/renew.lock")),
-        version=os.environ.get("ADDON_VERSION", "4.0.2"),
+        version=os.environ.get("ADDON_VERSION", "4.0.0"),
     )
     return bridge.run_forever()
 

@@ -1,6 +1,6 @@
 # Reliability, Graceful Degradation & Disaster Recovery
 
-This document explains how **Multi-DDNS-with-cert** (`v4.0.2`) keeps Home Assistant's HTTPS certificate valid even when an upstream DDNS provider experiences an outage, while protecting against Let's Encrypt rate limits and false positives.
+This document explains how **Multi-DDNS-with-cert** (`v4.0.0`) keeps Home Assistant's HTTPS certificate valid even when an upstream DDNS provider experiences an outage, while protecting against Let's Encrypt rate limits and false positives.
 
 ---
 

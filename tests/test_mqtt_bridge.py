@@ -84,7 +84,7 @@ def _make_bridge(tmp_path: Path, mqtt_overrides: dict[str, Any] | None = None, s
     _write_json(
         state_path,
         {
-            "version": "4.0.2",
+            "version": "4.0.0",
             "addon_status": "idle",
             "network": {"ipv4": "203.0.113.10", "ipv6": "", "wan_ok": True},
             "providers": {
@@ -130,7 +130,7 @@ def _make_bridge(tmp_path: Path, mqtt_overrides: dict[str, Any] | None = None, s
         history_path=hist_path,
         fifo_path=fifo_path,
         lock_path=lock_path,
-        version="4.0.2",
+        version="4.0.0",
         client_factory=factory,
         now_fn=lambda: clock["now"],
     )
@@ -142,7 +142,7 @@ def _make_bridge(tmp_path: Path, mqtt_overrides: dict[str, Any] | None = None, s
 def test_discovery_payload_is_strictly_read_only_no_buttons() -> None:
     payload = mqtt_bridge.build_device_discovery_payload(
         base_topic="multi_ddns_cert",
-        version="4.0.2",
+        version="4.0.0",
         providers=["duckdns", "dynu", "freemyip"],
     )
     assert payload["avty_t"] == "multi_ddns_cert/status"
@@ -201,6 +201,9 @@ def test_removed_provider_republishes_pruned_discovery(tmp_path: Path) -> None:
         disc = json.loads(disc_msgs[0])
         assert "freemyip_problem" not in disc["cmps"]
         assert "duckdns_problem" in disc["cmps"]
+        # Stale retained provider topic is cleared with empty retained payload
+        cleared = [(t, p, r) for (t, p, _q, r) in client.published if t == "multi_ddns_cert/provider/freemyip"]
+        assert cleared == [("multi_ddns_cert/provider/freemyip", "", True)]
     finally:
         os.close(reader_fd)
 
@@ -222,6 +225,12 @@ def test_fail_closed_when_command_token_missing_or_short(tmp_path: Path) -> None
 def test_strict_admin_command_guardrails(tmp_path: Path) -> None:
     bridge, _client, reader_fd, clock, _state, hist_path, lock_path = _make_bridge(tmp_path)
     try:
+        # 0. Oversized payload rejected before decode (memory DoS protection)
+        status, _ = bridge.handle_command_message(
+            "multi_ddns_cert/command/force_renew", b"A" * 10_000, retain=False
+        )
+        assert status == "rejected_oversized"
+
         # 1. Retained message must be rejected (replay defense)
         status, _ = bridge.handle_command_message(
             "multi_ddns_cert/command/force_renew", b"super-secret-admin-token", retain=True

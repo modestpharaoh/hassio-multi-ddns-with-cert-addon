@@ -16,15 +16,20 @@ chmod +x "${TMPDIR}/bin/sleep"
 
 cat <<EOF > "${TMPDIR}/bin/curl"
 #!/usr/bin/env bash
-echo "curl \$*" >> "${TMPDIR}/curls.log"
-args="\$*"
-if [[ "\${args}" == *"duckdns.org/update"* ]]; then
+echo "argv: \$*" >> "${TMPDIR}/curls_argv.log"
+stdin_cfg=""
+if [[ " \$* " == *" -K - "* ]]; then
+  stdin_cfg="\$(cat)"
+fi
+combined="\$* \${stdin_cfg}"
+echo "curl \${combined}" >> "${TMPDIR}/curls.log"
+if [[ "\${combined}" == *"duckdns.org/update"* ]]; then
   echo "OK"
-elif [[ "\${args}" == *"freemyip.com/update"* ]]; then
+elif [[ "\${combined}" == *"freemyip.com/update"* ]]; then
   echo "OK"
-elif [[ "\${args}" == *"api.dynu.com/v2/dns"* && "\${args}" == *"GET"* && "\${args}" != *"/record"* ]]; then
+elif [[ "\${combined}" == *"api.dynu.com/v2/dns"* && "\${combined}" == *"GET"* && "\${combined}" != *"/record"* ]]; then
   echo '{"domains":[{"id":4242,"name":"stargate-hans.freeddns.org"}]}'
-elif [[ "\${args}" == *"api.dynu.com/v2/dns/4242/record"* && "\${args}" == *"GET"* ]]; then
+elif [[ "\${combined}" == *"api.dynu.com/v2/dns/4242/record"* && "\${combined}" == *"GET"* ]]; then
   echo '{"dnsRecords":[{"id":99,"recordType":"TXT","nodeName":"_acme-challenge"},{"id":100,"recordType":"TXT","nodeName":"@"}]}'
 else
   echo '{"statusCode":200}'
@@ -91,8 +96,8 @@ LOG_LEVEL="debug" ADDON_LOG_LEVEL="debug" \
   CERTBOT_DOMAIN="stargate-hans.freeddns.org" CERTBOT_VALIDATION="expected-acme-token-123" \
   "${APP_DIR}/cleanup_script.sh" >/dev/null 2>"${TMPDIR}/dynu_clean.err"
 test ! -s "${TMPDIR}/dynu_clean.err"
-grep -q "DELETE https://api.dynu.com/v2/dns/4242/record/99" "${TMPDIR}/curls.log"
-! grep -q "DELETE https://api.dynu.com/v2/dns/4242/record/100" "${TMPDIR}/curls.log"
+grep -q "DELETE.*https://api.dynu.com/v2/dns/4242/record/99" "${TMPDIR}/curls.log"
+! grep -q "DELETE.*https://api.dynu.com/v2/dns/4242/record/100" "${TMPDIR}/curls.log"
 
 echo "[test_dns_hooks] 2. Batched multi-provider auth via CERTBOT_REMAINING_CHALLENGES (single delay & settle)"
 rm -f "${TMPDIR}/txt_calls" "${TMPDIR}/auth.queue"
@@ -145,6 +150,8 @@ for dom in "stargate-hans.duckdns.org" "stargate-hans.freemyip.com"; do
   test ! -s "${TMPDIR}/clean_${dom}.err"
 done
 grep -q "freemyip.com/update?token=fmi-secret&domain=stargate-hans.freemyip.com&txt=null" "${TMPDIR}/curls.log"
+# Security check: NO secret token ever appeared in curl CLI arguments (ps aux safe!)
+! grep -qE "duck-secret|dynu-secret|fmi-secret" "${TMPDIR}/curls_argv.log"
 
 echo "[test_dns_hooks] 4. Live DNS A-record drift detection (domain_ip_drifted)"
 cat <<'EOF' > "${TMPDIR}/bin/dig"

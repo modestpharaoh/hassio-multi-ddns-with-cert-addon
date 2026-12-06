@@ -1,6 +1,6 @@
 # Architecture Overview
 
-**Multi-DDNS-with-cert** (`v4.0.2`) is a Home Assistant add-on built on `ghcr.io/home-assistant/base:3.24` (Alpine 3.24, 64-bit `aarch64` / `amd64`) that synchronizes Dynamic DNS records across **DuckDNS**, **DynuDNS**, and **FreeMyIP**, manages unified **Let's Encrypt** DNS-01 SSL certificates (including wildcards and custom CNAME aliases), and optionally exposes read-only health sensors and strict admin-only controls via **MQTT** without requiring Supervisor or Home Assistant Core API permissions.
+**Multi-DDNS-with-cert** (`v4.0.0`) is a Home Assistant add-on built on `ghcr.io/home-assistant/base:3.24` (Alpine 3.24, 64-bit `aarch64` / `amd64`) that synchronizes Dynamic DNS records across **DuckDNS**, **DynuDNS**, and **FreeMyIP**, manages unified **Let's Encrypt** DNS-01 SSL certificates (including wildcards and custom CNAME aliases), and optionally exposes read-only health sensors and strict admin-only controls via **MQTT** without requiring Supervisor or Home Assistant Core API permissions.
 
 ---
 

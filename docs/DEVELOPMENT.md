@@ -15,7 +15,7 @@
 ├── multi-ddns-with-cert/
 │   ├── Dockerfile                 # Alpine 3.24 base + certbot, openssl, bind-tools, jq, py3-paho-mqtt
 │   ├── build.json                 # aarch64 & amd64 base image mappings
-│   ├── config.json                # Add-on manifest & configuration schema (v4.0.2)
+│   ├── config.json                # Add-on manifest & configuration schema (v4.0.0)
 │   ├── DOCS.md                    # Home Assistant Add-on Store documentation tab
 │   ├── CHANGELOG.md               # Release history
 │   └── app/

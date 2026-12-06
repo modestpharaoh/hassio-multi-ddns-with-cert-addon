@@ -33,6 +33,16 @@ LOG_LEVEL="debug" ADDON_LOG_LEVEL="info" \
 test ! -s "${TMPDIR}/deploy.err"
 test -f "${TMPDIR}/ssl/fullchain.pem.bak"
 test -f "${TMPDIR}/ssl/privkey.pem.bak"
+test "$(stat -c '%a' "${TMPDIR}/ssl/privkey.pem")" = "600"
+test "$(stat -c '%a' "${TMPDIR}/ssl/privkey.pem.bak")" = "600"
+
+# Path traversal in CERTFILE / KEYFILE must be rejected
+if CERT_DIR="${TMPDIR}/ssl" CERTFILE="../evil.pem" KEYFILE="privkey.pem" \
+  RENEWED_LINEAGE="${TMPDIR}/le/live/hass-cert" \
+  "${APP_DIR}/deploy_hook.sh" >/dev/null 2>&1; then
+  echo "FAIL: Expected deploy_hook.sh to reject path traversal filename"
+  exit 1
+fi
 
 echo "[test_cert_lifecycle] 2. Self-healing recovery, stat-cached cert parsing & degraded renewal guards"
 cat <<'EOF' > "${TMPDIR}/options.json"
@@ -176,26 +186,27 @@ rm -f "${TMPDIR}/ssl/privkey.pem"
   test -f "${CERT_DIR}/${CERTFILE}"
   test -f "${CERT_DIR}/${KEYFILE}"
 
-  # Verify transient ACME RemoteDisconnected triggers a single retry and succeeds
+  # Verify transient ACME RemoteDisconnected triggers a single retry EVEN when older log entries contain acme:error:unauthorized!
   mkdir -p "${LE_LOGS_DIR}"
+  printf "2026-12-01 old run: urn:ietf:params:acme:error:unauthorized :: old error\n" > "${LE_LOGS_DIR}/letsencrypt.log"
   certbot_invocations=0
   certbot() {
     certbot_invocations=$((certbot_invocations + 1))
     if [ "${certbot_invocations}" -eq 1 ]; then
-      printf "requests.exceptions.ConnectionError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))\n" > "${LE_LOGS_DIR}/letsencrypt.log"
+      printf "requests.exceptions.ConnectionError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))\n" >> "${LE_LOGS_DIR}/letsencrypt.log"
       return 1
     fi
-    : > "${LE_LOGS_DIR}/letsencrypt.log"
+    printf "Successfully received certificate.\n" >> "${LE_LOGS_DIR}/letsencrypt.log"
     return 0
   }
   run_certbot_cmd certonly --dry-run
   test "${certbot_invocations}" -eq 2
 
-  # Verify ACME rate-limit errors are NEVER retried
+  # Verify ACME rate-limit errors in the NEW slice are NEVER retried
   certbot_invocations=0
   certbot() {
     certbot_invocations=$((certbot_invocations + 1))
-    printf "urn:ietf:params:acme:error:rateLimited :: too many certificates\n" > "${LE_LOGS_DIR}/letsencrypt.log"
+    printf "urn:ietf:params:acme:error:rateLimited :: too many certificates\n" >> "${LE_LOGS_DIR}/letsencrypt.log"
     return 1
   }
   set +e

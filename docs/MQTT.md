@@ -1,6 +1,6 @@
 # MQTT Integration & Home Assistant Discovery Guide
 
-**Multi-DDNS-with-cert** (`v4.0.2`) includes an optional, zero-Supervisor-permission MQTT bridge (`mqtt_bridge.py`) that exposes provider health sensors, certificate expiry/degradation monitoring, and **Strict Admin-Only** remote triggers (`force_renew` and `force_ddns`).
+**Multi-DDNS-with-cert** (`v4.0.0`) includes an optional, zero-Supervisor-permission MQTT bridge (`mqtt_bridge.py`) that exposes provider health sensors, certificate expiry/degradation monitoring, and **Strict Admin-Only** remote triggers (`force_renew` and `force_ddns`).
 
 ---
 

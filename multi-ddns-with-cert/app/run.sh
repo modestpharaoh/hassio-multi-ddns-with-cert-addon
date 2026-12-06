@@ -7,7 +7,7 @@ export __BASHIO_LOG_TIMESTAMP="%y-%m-%d %T"
 # Ensure bashio's internal numeric LOG_LEVEL env var is never polluted by a string value
 unset LOG_LEVEL
 
-ADDON_VERSION="4.0.2"
+ADDON_VERSION="4.0.0"
 ADDON_LOG_LEVEL="info"
 if bashio::config.has_value 'log_level'; then
   ADDON_LOG_LEVEL="$(bashio::config 'log_level')"
@@ -157,9 +157,22 @@ effective_domain_args=()
 effective_main_domain_args=()
 excluded_domains_array=()
 
+# Return 0 only if PID exists AND is not a zombie ('Z') process
+function is_pid_alive() {
+  local pid="${1:-}"
+  [ -n "${pid}" ] || return 1
+  kill -0 "${pid}" 2>/dev/null || return 1
+  if [ -r "/proc/${pid}/stat" ]; then
+    local proc_state
+    proc_state="$(awk '{print $3}' "/proc/${pid}/stat" 2>/dev/null || true)"
+    [ "${proc_state}" != "Z" ] || return 1
+  fi
+  return 0
+}
+
 # Notify MQTT bridge immediately whenever state.json is updated
 function notify_mqtt_bridge() {
-  if [ -n "${MQTT_BRIDGE_PID}" ] && kill -0 "${MQTT_BRIDGE_PID}" 2>/dev/null; then
+  if is_pid_alive "${MQTT_BRIDGE_PID}"; then
     kill -USR1 "${MQTT_BRIDGE_PID}" 2>/dev/null || true
   fi
 }
@@ -170,25 +183,30 @@ function flush_and_notify() {
   fi
 }
 
-# Start or restart the optional zero-permission Python MQTT bridge
+# Start or restart the optional zero-permission Python MQTT bridge (reaping zombies cleanly)
 function ensure_mqtt_bridge() {
   if [ "${MQTT_ENABLED}" != true ]; then
     return 0
   fi
-  if [ -n "${MQTT_BRIDGE_PID}" ] && kill -0 "${MQTT_BRIDGE_PID}" 2>/dev/null; then
+  if is_pid_alive "${MQTT_BRIDGE_PID}"; then
     return 0
   fi
+  if [ -n "${MQTT_BRIDGE_PID}" ]; then
+    wait "${MQTT_BRIDGE_PID}" 2>/dev/null || true
+    MQTT_BRIDGE_PID=""
+  fi
   bashio::log.info "Starting zero-permission MQTT bridge..."
-  python3 /mqtt_bridge.py &
+  python3 /mqtt_bridge.py 8>&- &
   MQTT_BRIDGE_PID=$!
 }
 
 function cleanup_on_exit() {
   bashio::log.info "Shutting down Multi-DDNS-with-cert..."
-  if [ -n "${MQTT_BRIDGE_PID}" ] && kill -0 "${MQTT_BRIDGE_PID}" 2>/dev/null; then
+  if [ -n "${MQTT_BRIDGE_PID}" ]; then
     kill -TERM "${MQTT_BRIDGE_PID}" 2>/dev/null || true
     wait "${MQTT_BRIDGE_PID}" 2>/dev/null || true
   fi
+  exec 8>&- 2>/dev/null || true
   exit 0
 }
 trap cleanup_on_exit SIGTERM SIGINT
@@ -198,36 +216,59 @@ function recover_missing_certs_from_backup() {
   local cert_path="${CERT_DIR}/${CERTFILE}"
   local key_path="${CERT_DIR}/${KEYFILE}"
 
-  if [ ! -f "${cert_path}" ] && [ -f "${cert_path}.bak" ]; then
+  if [ ! -f "${cert_path}" ] && [ -f "${cert_path}.bak" ] && [ ! -L "${cert_path}.bak" ]; then
     bashio::log.warning "Live certificate ${cert_path} is missing; restoring from ${cert_path}.bak..."
     cp -f "${cert_path}.bak" "${cert_path}"
+    chmod 644 "${cert_path}" 2>/dev/null || true
   fi
 
-  if [ ! -f "${key_path}" ] && [ -f "${key_path}.bak" ]; then
+  if [ ! -f "${key_path}" ] && [ -f "${key_path}.bak" ] && [ ! -L "${key_path}.bak" ]; then
     bashio::log.warning "Live private key ${key_path} is missing; restoring from ${key_path}.bak..."
+    umask 077
     cp -f "${key_path}.bak" "${key_path}"
+    chmod 600 "${key_path}" 2>/dev/null || true
   fi
+}
+
+# Fetch and strictly validate current public IPv4 and IPv6 addresses
+function fetch_validated_ip() {
+  local family="$1"
+  local primary="$2"
+  local fallback="$3"
+  local candidate=""
+
+  if [[ "${primary}" != *://* ]]; then
+    candidate="${primary}"
+    if [ "${family}" = "4" ] && is_valid_ipv4 "${candidate}"; then
+      printf '%s' "${candidate}"
+      return 0
+    elif [ "${family}" = "6" ] && is_valid_ipv6 "${candidate}"; then
+      printf '%s' "${candidate}"
+      return 0
+    fi
+    return 1
+  fi
+
+  local url
+  for url in "${primary}" "${fallback}"; do
+    [[ "${url}" == https://* || "${url}" == http://* ]] || continue
+    candidate="$(curl -s -f -m 20 --max-filesize 256 "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [ "${family}" = "4" ] && is_valid_ipv4 "${candidate}"; then
+      printf '%s' "${candidate}"
+      return 0
+    elif [ "${family}" = "6" ] && is_valid_ipv6 "${candidate}"; then
+      printf '%s' "${candidate}"
+      return 0
+    fi
+  done
+  return 1
 }
 
 # Fetch current public IPv4 and IPv6 addresses
 function get_public_ip() {
   ip_changed=false
-
-  if [[ "${IPV4}" != *://* ]]; then
-    ipv4="${IPV4}"
-  else
-    ipv4="$(curl -s -f -m 20 "${IPV4}" 2>/dev/null | tr -d '[:space:]')" \
-      || ipv4="$(curl -s -f -m 20 "${IPV4_FALLBACK}" 2>/dev/null | tr -d '[:space:]')" \
-      || ipv4=""
-  fi
-
-  if [[ "${IPV6}" != *://* ]]; then
-    ipv6="${IPV6}"
-  else
-    ipv6="$(curl -s -f -m 20 "${IPV6}" 2>/dev/null | tr -d '[:space:]')" \
-      || ipv6="$(curl -s -f -m 20 "${IPV6_FALLBACK}" 2>/dev/null | tr -d '[:space:]')" \
-      || ipv6=""
-  fi
+  ipv4="$(fetch_validated_ip "4" "${IPV4}" "${IPV4_FALLBACK}" || true)"
+  ipv6="$(fetch_validated_ip "6" "${IPV6}" "${IPV6_FALLBACK}" || true)"
 
   bashio::log.debug "ipv4: ${ipv4}"
   bashio::log.debug "ipv6: ${ipv6}"
@@ -456,35 +497,48 @@ function sync_cert_state() {
     "${last_success}"
 }
 
-# Detect transient ACME transport/socket disconnects in Certbot's latest log
-# (never retries ACME rate-limit, authorization, or DNS validation errors).
+# Detect transient ACME transport/socket disconnects in ONLY the newly appended slice
+# of letsencrypt.log from the latest Certbot run (never retries rate-limit, auth, or DNS errors).
 function is_transient_certbot_error() {
+  local start_offset="${1:-0}"
   local log_file="${LE_LOGS_DIR}/letsencrypt.log"
   [ -f "${log_file}" ] || return 1
 
-  if grep -qE 'acme:error:(rateLimited|unauthorized|dns|invalidContact|rejectedIdentifier)' "${log_file}" 2>/dev/null; then
+  local recent_slice
+  recent_slice="$(tail -c +"$((start_offset + 1))" "${log_file}" 2>/dev/null || true)"
+  [ -n "${recent_slice}" ] || return 1
+
+  if printf '%s\n' "${recent_slice}" | grep -qE 'acme:error:(rateLimited|unauthorized|dns|invalidContact|rejectedIdentifier)'; then
     return 1
   fi
 
-  if grep -qE 'RemoteDisconnected|Connection aborted|ConnectionResetError|ReadTimeout|SSLEOFError|requests\.exceptions\.ConnectionError' "${log_file}" 2>/dev/null; then
+  if printf '%s\n' "${recent_slice}" | grep -qE 'RemoteDisconnected|Connection aborted|ConnectionResetError|ReadTimeout|SSLEOFError|requests\.exceptions\.ConnectionError'; then
     return 0
   fi
 
   return 1
 }
 
-# Invoke certbot with clean auth-queue lifecycle and a single automatic retry
-# on transient ACME transport drops (e.g., idle keep-alive RemoteDisconnected).
+# Invoke certbot with clean auth-queue lifecycle, closed parent FDs, and a single automatic
+# retry on transient ACME transport drops (e.g., idle keep-alive RemoteDisconnected).
 function run_certbot_cmd() {
   local attempt=1
   local max_attempts=2
   local retry_delay="${CERTBOT_TRANSIENT_RETRY_DELAY:-20}"
   local queue_file="${AUTH_CHALLENGE_QUEUE:-}"
+  local log_file="${LE_LOGS_DIR}/letsencrypt.log"
+  local log_offset=0
   local rc=0
 
   while [ "${attempt}" -le "${max_attempts}" ]; do
     [ -n "${queue_file}" ] && rm -f "${queue_file}"
-    if certbot "$@"; then
+    if [ -f "${log_file}" ]; then
+      log_offset="$(wc -c < "${log_file}" 2>/dev/null || echo 0)"
+    else
+      log_offset=0
+    fi
+
+    if certbot "$@" 8>&- 9>&-; then
       rc=0
     else
       rc=$?
@@ -495,7 +549,7 @@ function run_certbot_cmd() {
       return 0
     fi
 
-    if [ "${attempt}" -lt "${max_attempts}" ] && is_transient_certbot_error; then
+    if [ "${attempt}" -lt "${max_attempts}" ] && is_transient_certbot_error "${log_offset}"; then
       bashio::log.warning "Certbot failed due to a transient ACME connection error (exit code ${rc}); retrying once in ${retry_delay}s..."
       sleep "${retry_delay}"
       attempt=$((attempt + 1))
@@ -518,6 +572,7 @@ function run_certbot_for_effective_domains() {
     "--config-dir" "${LE_DIR}"
     "--work-dir" "${LE_WORK_DIR}"
     "--logs-dir" "${LE_LOGS_DIR}"
+    "--max-log-backups" "10"
     "--manual-auth-hook" "/auth_script.sh"
     "--manual-cleanup-hook" "/cleanup_script.sh"
     "--agree-tos"
@@ -587,6 +642,11 @@ function run_certbot_for_effective_domains() {
   return 0
 }
 
+function release_renew_lock() {
+  flock -u 9 2>/dev/null || true
+  exec 9>&- 2>/dev/null || true
+}
+
 # Resilient Let's Encrypt certificate issuance / renewal orchestrator
 # Usage: le_renew [force(true|false)]
 function le_renew() {
@@ -600,8 +660,10 @@ function le_renew() {
   fi
 
   # Concurrency guard via flock
+  mkdir -p "$(dirname "${RENEW_LOCK_FILE}")"
   exec 9>"${RENEW_LOCK_FILE}"
   if ! flock -n 9; then
+    exec 9>&- 2>/dev/null || true
     bashio::log.warning "Certificate renewal already in progress; skipping concurrent request."
     return 2
   fi
@@ -654,7 +716,7 @@ function le_renew() {
             LE_UPDATE_SUCCESS=false
             sync_cert_state "" "deferred_unhealthy_provider"
             flush_and_notify
-            flock -u 9
+            release_renew_lock
             return 1
           fi
           # Cert still valid > 30d and matches configured domains: no action needed yet
@@ -676,7 +738,7 @@ function le_renew() {
     state_set_addon_status "error"
     sync_cert_state "" "blocked_all_providers_unhealthy"
     flush_and_notify
-    flock -u 9
+    release_renew_lock
     return 1
   fi
 
@@ -696,7 +758,7 @@ function le_renew() {
     LE_UPDATE_SUCCESS=true
     sync_cert_state
     flush_and_notify
-    flock -u 9
+    release_renew_lock
     return 0
   fi
 
@@ -708,7 +770,7 @@ function le_renew() {
       bashio::log.warning "Production 7-day certificate budget (${PROD_WEEKLY_BUDGET}/week) reached; rejecting forced renewal to protect Let's Encrypt rate limits."
       state_set_last_command "force_renew" "rejected_rate_limit" "7-day production budget reached (${PROD_WEEKLY_BUDGET}/week)"
       flush_and_notify
-      flock -u 9
+      release_renew_lock
       return 3
     fi
   fi
@@ -729,7 +791,7 @@ function le_renew() {
     refresh_cert_cache --force
     sync_cert_state "" "failed"
     flush_and_notify
-    flock -u 9
+    release_renew_lock
     return 1
   fi
 
@@ -753,7 +815,7 @@ function le_renew() {
 
   sync_cert_state "" "${result_label}" "$(iso_now)"
   flush_and_notify
-  flock -u 9
+  release_renew_lock
   return 0
 }
 
@@ -826,7 +888,7 @@ function run_ddns_updates() {
       if [ -n "${ipv4}" ]; then
         bashio::log.debug "Domain ${domain}: Updating DuckDNS IPv4: ${ipv4}"
         local duck_ipv4_resp
-        if duck_ipv4_resp="$(curl -s -f -m 15 "https://www.duckdns.org/update?domains=${domain}&token=${Duck_Token}&ip=${ipv4}" 2>&1)"; then
+        if duck_ipv4_resp="$(curl_secret_cfg 15 "https://www.duckdns.org/update?domains=${domain}&token=${Duck_Token}&ip=${ipv4}" "" 2>&1)"; then
           bashio::log.debug "Domain ${domain}: DuckDNS IPv4 response: ${duck_ipv4_resp}"
           if [[ "${duck_ipv4_resp}" == OK* ]]; then
             duck_ok=true
@@ -843,7 +905,7 @@ function run_ddns_updates() {
       if [ -n "${ipv6}" ]; then
         bashio::log.debug "Domain ${domain}: Updating DuckDNS IPv6: ${ipv6}"
         local duck_ipv6_resp
-        if duck_ipv6_resp="$(curl -s -f -m 15 "https://www.duckdns.org/update?domains=${domain}&token=${Duck_Token}&ipv6=${ipv6}" 2>&1)"; then
+        if duck_ipv6_resp="$(curl_secret_cfg 15 "https://www.duckdns.org/update?domains=${domain}&token=${Duck_Token}&ipv6=${ipv6}" "" 2>&1)"; then
           bashio::log.debug "Domain ${domain}: DuckDNS IPv6 response: ${duck_ipv6_resp}"
           [[ "${duck_ipv6_resp}" == OK* ]] && duck_ok=true
         else
@@ -871,7 +933,7 @@ function run_ddns_updates() {
       if [ -n "${ipv4}" ]; then
         bashio::log.debug "Domain ${domain}: Updating FreeMyIP IPv4: ${ipv4}"
         local fmi_ipv4_resp
-        if fmi_ipv4_resp="$(curl -s -f -m 15 "https://freemyip.com/update?token=${Freemyip_Token}&domain=${domain}&myip=${ipv4}" 2>&1)"; then
+        if fmi_ipv4_resp="$(curl_secret_cfg 15 "https://freemyip.com/update?token=${Freemyip_Token}&domain=${domain}&myip=${ipv4}" "" 2>&1)"; then
           bashio::log.debug "Domain ${domain}: FreeMyIP IPv4 response: ${fmi_ipv4_resp}"
           if [[ -n "${fmi_ipv4_resp}" && "${fmi_ipv4_resp}" != ERROR* ]]; then
             fmi_ok=true
@@ -888,7 +950,7 @@ function run_ddns_updates() {
       if [ -n "${ipv6}" ]; then
         bashio::log.debug "Domain ${domain}: Updating FreeMyIP IPv6: ${ipv6}"
         local fmi_ipv6_resp
-        if fmi_ipv6_resp="$(curl -s -f -m 15 "https://freemyip.com/update?token=${Freemyip_Token}&domain=${domain}&myip=${ipv6}" 2>&1)"; then
+        if fmi_ipv6_resp="$(curl_secret_cfg 15 "https://freemyip.com/update?token=${Freemyip_Token}&domain=${domain}&myip=${ipv6}" "" 2>&1)"; then
           bashio::log.debug "Domain ${domain}: FreeMyIP IPv6 response: ${fmi_ipv6_resp}"
           [[ -n "${fmi_ipv6_resp}" && "${fmi_ipv6_resp}" != ERROR* ]] && fmi_ok=true
         else
@@ -923,11 +985,8 @@ function run_ddns_updates() {
             --arg ipv6 "${ipv6}" \
             --argjson wc "${WILDCARD}" \
             '{name: $name, ipv4Address: $ipv4, ipv6Address: $ipv6, ipv4WildcardAlias: $wc, ipv6WildcardAlias: $wc}')"
-          if dynu_ip_resp="$(curl -s -f -m 20 -X POST \
-            -H "API-Key: ${Dynu_Token}" \
-            -H "Content-Type: application/json" \
-            "https://api.dynu.com/v2/dns/${dynu_id}" \
-            -d "${dynu_payload}" 2>&1)"; then
+          if dynu_ip_resp="$(curl_secret_cfg 20 "https://api.dynu.com/v2/dns/${dynu_id}" "API-Key: ${Dynu_Token}" \
+            -X POST -H "Content-Type: application/json" -d "${dynu_payload}" 2>&1)"; then
             bashio::log.debug "Domain ${domain}: DynuDNS update response: ${dynu_ip_resp}"
           else
             prov_failed["dynu"]=1
@@ -1058,9 +1117,13 @@ mkfifo -m 600 "${CMD_FIFO}"
 # Keep FIFO open read-write on FD 8 so `read -t` blocks cleanly without immediate EOF
 exec 8<>"${CMD_FIFO}"
 
-# Initialize state (pruning any removed providers/domains) & load domains
+# Initialize state (pruning any removed providers/domains) & restore persisted excluded domains
 get_domains_arrays
 state_init "${STATE_FILE}" "${OPTIONS_FILE}" "${ADDON_VERSION}"
+excluded_domains_array=()
+while IFS= read -r _persisted_excl; do
+  [ -n "${_persisted_excl}" ] && excluded_domains_array+=("${_persisted_excl}")
+done < <(state_get_persisted_excluded_domains "${domains_array[@]}")
 
 # Initial public IP and certificate inspection
 get_public_ip

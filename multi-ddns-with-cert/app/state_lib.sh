@@ -5,7 +5,7 @@
 # degraded-domain filtering, and 7-day Certbot issuance budget helpers.
 # Pure Bash + jq (zero bashio dependency so it is fully unit-testable).
 
-ADDON_VERSION="${ADDON_VERSION:-4.0.2}"
+ADDON_VERSION="${ADDON_VERSION:-4.0.0}"
 STATE_FILE="${STATE_FILE:-/data/state.json}"
 RENEWAL_HISTORY_FILE="${RENEWAL_HISTORY_FILE:-/data/renewal_history.json}"
 OPTIONS_FILE="${OPTIONS_FILE:-/data/options.json}"
@@ -340,12 +340,27 @@ function state_flush_if_changed() {
 
   mkdir -p "$(dirname "${STATE_FILE}")"
   local tmp_file="${STATE_FILE}.tmp.$$"
+  rm -f "${tmp_file}"
+  [ -L "${STATE_FILE}" ] && rm -f "${STATE_FILE}"
   umask 077
   printf '%s\n' "${canonical}" > "${tmp_file}"
   chmod 600 "${tmp_file}"
   mv -f "${tmp_file}" "${STATE_FILE}"
   _LAST_FLUSHED_CANONICAL="${canonical}"
   return 0
+}
+
+# Print persisted excluded_domains (one per line) that are still present in configured domains
+function state_get_persisted_excluded_domains() {
+  if [ "$#" -eq 0 ] || [ -z "${_STATE_JSON}" ]; then
+    return 0
+  fi
+  local cfg_json
+  cfg_json="$(array_to_json "$@")"
+  jq -r --argjson cfg "${cfg_json}" '
+    (.certificate.excluded_domains // [])[]
+    | select(. as $d | ($cfg | index($d)) != null)
+  ' <<< "${_STATE_JSON}" 2>/dev/null || true
 }
 
 # Compute effective vs excluded domains based on current provider health and OPTIONS_FILE aliases.
@@ -436,6 +451,8 @@ function budget_record_issuance() {
     '[.[] | select(type == "number" and . >= $cutoff)] + [$ts]' <<< "${existing}")"
 
   local tmp_file="${history_file}.tmp.$$"
+  rm -f "${tmp_file}"
+  [ -L "${history_file}" ] && rm -f "${history_file}"
   umask 077
   printf '%s\n' "${updated}" > "${tmp_file}"
   chmod 600 "${tmp_file}"
