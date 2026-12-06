@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
+# shellcheck disable=SC2016
 
 # Lightweight dual-mode logging helpers:
 # - Inside run.sh (where bashio is loaded): delegates to bashio::log.*
@@ -59,14 +60,63 @@ function log_error() {
   fi
 }
 
+# Execute curl reading sensitive URL and/or headers from stdin (-K -) so API tokens
+# and keys are never exposed in process arguments (ps aux / /proc/<pid>/cmdline).
+# Usage: curl_secret_cfg "$timeout_sec" "$url" ["$extra_header"] [-- extra curl args...]
+function curl_secret_cfg() {
+  local timeout_s="$1"
+  local url="$2"
+  local extra_hdr="${3:-}"
+  shift $(( $# >= 3 ? 3 : $# ))
+
+  local escaped_url="${url//\\/\\\\}"
+  escaped_url="${escaped_url//\"/\\\"}"
+
+  if [ -n "${extra_hdr}" ]; then
+    local escaped_hdr="${extra_hdr//\\/\\\\}"
+    escaped_hdr="${escaped_hdr//\"/\\\"}"
+    printf 'url = "%s"\nheader = "%s"\n' "${escaped_url}" "${escaped_hdr}" \
+      | curl -s -f -m "${timeout_s}" "$@" -K -
+  else
+    printf 'url = "%s"\n' "${escaped_url}" \
+      | curl -s -f -m "${timeout_s}" "$@" -K -
+  fi
+}
+
+# Validate IPv4 dotted-quad address (0-255 per octet)
+function is_valid_ipv4() {
+  local ip="${1:-}"
+  [[ "${ip}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  local IFS='.'
+  local -a octets=()
+  read -r -a octets <<< "${ip}"
+  local o
+  for o in "${octets[@]}"; do
+    [ "${o}" -le 255 ] 2>/dev/null || return 1
+  done
+  return 0
+}
+
+# Validate IPv6 address format (hex digits & colons, max 45 chars)
+function is_valid_ipv6() {
+  local ip="${1:-}"
+  if [ "${#ip}" -lt 2 ] || [ "${#ip}" -gt 45 ]; then
+    return 1
+  fi
+  [[ "${ip}" == *:* ]] || return 1
+  [[ "${ip}" =~ ^[0-9A-Fa-f:.]+$ ]] || return 1
+  return 0
+}
+
 # Resolve an alias domain (from /data/options.json) to its backing DDNS domain.
 # Returns the original domain if no alias mapping exists.
 function resolve_alias_target() {
   local domain="$1"
   local target=""
+  local opts_file="${OPTIONS_FILE:-/data/options.json}"
 
-  if [ -f /data/options.json ]; then
-    target="$(jq -r --arg dom "${domain}" '.aliases[]? | select(.domain == $dom) | .alias // empty' /data/options.json 2>/dev/null | head -n 1)"
+  if [ -f "${opts_file}" ]; then
+    target="$(jq -r --arg dom "${domain}" '.aliases[]? | select(.domain == $dom) | .alias // empty' "${opts_file}" 2>/dev/null | head -n 1)"
   fi
 
   if [ -n "${target}" ]; then
@@ -87,9 +137,8 @@ function get_dynu_domain_id() {
 
   for ((i = 1; i <= repeat_count; i++)); do
     log_debug "Domain ${domain}: Attempt #${i}: Querying Dynu API for domain list..."
-    if resp="$(curl -s -f -m 20 -X GET "https://api.dynu.com/v2/dns" \
-      -H "accept: application/json" \
-      -H "API-Key: ${dynu_token}")"; then
+    if resp="$(curl_secret_cfg 20 "https://api.dynu.com/v2/dns" "API-Key: ${dynu_token}" \
+      -X GET -H "accept: application/json")"; then
       failed=0
       break
     fi
@@ -114,45 +163,100 @@ function get_dynu_domain_id() {
   return 1
 }
 
+# Check whether a domain's live DNS A/AAAA record has drifted from our current public IP(s).
+# Returns 0 if drifted (update needed), 1 if DNS matches (or dig unavailable / resolver unreachable).
+# Usage: domain_ip_drifted "$domain" "$expected_ipv4" "$expected_ipv6"
+function domain_ip_drifted() {
+  local domain="$1"
+  local expected_v4="${2:-}"
+  local expected_v6="${3:-}"
+  local resolver ans
+
+  if ! command -v dig >/dev/null 2>&1; then
+    return 1
+  fi
+
+  if [ -n "${expected_v4}" ]; then
+    ans=""
+    for resolver in "@1.1.1.1" "@8.8.8.8" ""; do
+      if [ -n "${resolver}" ]; then
+        ans="$(dig +short +time=4 +tries=1 A "${resolver}" "${domain}" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' || true)"
+      else
+        ans="$(dig +short +time=4 +tries=1 A "${domain}" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' || true)"
+      fi
+      if [ -n "${ans}" ]; then
+        break
+      fi
+    done
+
+    if [ -n "${ans}" ] && ! printf '%s\n' "${ans}" | grep -Fxq "${expected_v4}"; then
+      log_info "Domain ${domain}: DNS A record drifted (DNS='${ans//$'\n'/,}' != public='${expected_v4}'); triggering update."
+      return 0
+    fi
+  fi
+
+  if [ -n "${expected_v6}" ]; then
+    ans=""
+    for resolver in "@1.1.1.1" "@8.8.8.8" ""; do
+      if [ -n "${resolver}" ]; then
+        ans="$(dig +short +time=4 +tries=1 AAAA "${resolver}" "${domain}" 2>/dev/null | grep -E ':' || true)"
+      else
+        ans="$(dig +short +time=4 +tries=1 AAAA "${domain}" 2>/dev/null | grep -E ':' || true)"
+      fi
+      if [ -n "${ans}" ]; then
+        break
+      fi
+    done
+
+    if [ -n "${ans}" ] && ! printf '%s\n' "${ans}" | grep -Fxqi "${expected_v6}"; then
+      log_info "Domain ${domain}: DNS AAAA record drifted (DNS='${ans//$'\n'/,}' != public='${expected_v6}'); triggering update."
+      return 0
+    fi
+  fi
+
+  return 1
+}
+
 # Discover authoritative nameservers for the domain's parent zone (walking up labels).
 # Usage: get_authoritative_ns "$domain"
 function get_authoritative_ns() {
   local candidate="$1"
-  local ns_list=""
+  local ns_list="" resolver="" raw_ns=""
 
   while [[ "${candidate}" == *.* ]]; do
-    ns_list="$(dig +short +time=5 +tries=1 NS @1.1.1.1 "${candidate}" 2>/dev/null \
-      || dig +short +time=5 +tries=1 NS @8.8.8.8 "${candidate}" 2>/dev/null \
-      || true)"
-    ns_list="$(printf '%s\n' "${ns_list}" | sed 's/\.$//' | grep -E '^[A-Za-z0-9._-]+$' | sort -u)"
-    if [ -n "${ns_list}" ]; then
-      printf '%s\n' "${ns_list}"
-      return 0
-    fi
+    ns_list=""
+    for resolver in "@1.1.1.1" "@8.8.8.8" ""; do
+      if [ -n "${resolver}" ]; then
+        raw_ns="$(dig +short +time=3 +tries=2 NS "${resolver}" "${candidate}" 2>/dev/null || true)"
+      else
+        raw_ns="$(dig +short +time=3 +tries=2 NS "${candidate}" 2>/dev/null || true)"
+      fi
+      ns_list="$(printf '%s\n' "${raw_ns}" | sed 's/\.$//' | grep -E '^[A-Za-z0-9._-]+$' | sort -u)"
+      if [ -n "${ns_list}" ]; then
+        printf '%s\n' "${ns_list}"
+        return 0
+      fi
+    done
     candidate="${candidate#*.}"
   done
   return 1
 }
 
-# Verify DNS-01 TXT record propagation across BOTH 8.8.8.8 and 1.1.1.1 AND all
-# authoritative nameservers (when not a CNAME alias), plus an initial delay to
-# avoid negative DNS caching and a 45s post-match settle wait for anycast NS sync.
-# Usage: verify_challenge "$domain" "$expected_txt_value"
-function verify_challenge() {
-  local domain="$1"
-  local expected_txt="$2"
-  local txt_record="_acme-challenge.${domain}"
-  local initial_delay=15
-  local timeout_seconds=240
-  local check_interval=10
-  local settle_seconds=45
-  local elapsed=0
-  local resolvers=("@8.8.8.8" "@1.1.1.1")
-  local cname_target=""
-  local ns=""
-  local resolver txt_value dig_rc
-  local missing=()
-  local public_reachable=0
+# Verify DNS-01 TXT record propagation for one or more challenges using ONLY the
+# authoritative nameservers of each provider zone (no 1.1.1.1 / 8.8.8.8 recursive
+# resolvers), with a single initial delay, sticky per-NS quorum tracking, wall-clock
+# timeout, and a single post-quorum anycast settle wait.
+# Usage: verify_challenges_batch "domain|target_domain|expected_txt" [...]
+function verify_challenges_batch() {
+  local entries=("$@")
+  if [ "${#entries[@]}" -eq 0 ]; then
+    return 0
+  fi
+
+  local initial_delay="${DNS_INITIAL_DELAY:-15}"
+  local timeout_seconds="${DNS_VERIFY_TIMEOUT:-180}"
+  local check_interval="${DNS_CHECK_INTERVAL:-5}"
+  local settle_seconds="${DNS_SETTLE_SECONDS:-30}"
 
   if ! command -v dig &> /dev/null; then
     log_warning "dig command not found; sleeping 60 seconds blindly for DNS propagation."
@@ -160,64 +264,118 @@ function verify_challenge() {
     return 0
   fi
 
-  log_info "Domain ${domain}: Waiting ${initial_delay}s before DNS polling to avoid negative caching..."
+  log_info "Waiting ${initial_delay}s before authoritative DNS polling for ${#entries[@]} challenge(s)..."
   sleep "${initial_delay}"
 
-  # Include authoritative nameservers unless _acme-challenge is a CNAME alias
-  cname_target="$(dig +short +time=5 +tries=1 CNAME @1.1.1.1 "${txt_record}" 2>/dev/null || true)"
-  if [ -z "${cname_target}" ]; then
+  local -a entry_domains=()
+  local -a entry_targets=()
+  local -a entry_txts=()
+  local -a entry_pending_ns=()
+  local entry dom tgt txt ns resolvers_str
+  local -a ns_arr=()
+
+  for entry in "${entries[@]}"; do
+    IFS='|' read -r dom tgt txt <<< "${entry}"
+    [ -n "${dom}" ] || continue
+    tgt="${tgt:-$dom}"
+    resolvers_str=""
+
     while IFS= read -r ns; do
-      [ -n "${ns}" ] && resolvers+=("@${ns}")
-    done < <(get_authoritative_ns "${domain}")
-  else
-    log_debug "Domain ${domain}: ${txt_record} is a CNAME (${cname_target}); verifying via public recursive resolvers."
+      [ -n "${ns}" ] && resolvers_str="${resolvers_str:+${resolvers_str} }@${ns}"
+    done < <(get_authoritative_ns "${tgt}")
+
+    if [ -z "${resolvers_str}" ]; then
+      log_warning "Domain ${dom}: Could not discover authoritative nameservers for ${tgt}; falling back to system DNS."
+      resolvers_str="__SYSTEM_DNS__"
+    else
+      read -r -a ns_arr <<< "${resolvers_str}"
+      log_info "Domain ${dom}: Waiting up to ${timeout_seconds}s for _acme-challenge.${tgt} across ${#ns_arr[@]} authoritative DNS server(s) (${resolvers_str})..."
+    fi
+
+    entry_domains+=("${dom}")
+    entry_targets+=("${tgt}")
+    entry_txts+=("${txt}")
+    entry_pending_ns+=("${resolvers_str}")
+  done
+
+  if [ "${#entry_domains[@]}" -eq 0 ]; then
+    return 0
   fi
 
-  log_info "Domain ${domain}: Waiting up to ${timeout_seconds}s for ${txt_record} to propagate across all ${#resolvers[@]} DNS servers (${resolvers[*]})..."
+  local start_ts now_ts elapsed total_pending idx txt_record expected_txt resolver txt_value
+  local -a pending_arr=()
+  local -a still_missing=()
+  start_ts="$(date +%s)"
 
-  while [ "${elapsed}" -lt "${timeout_seconds}" ]; do
-    missing=()
-    public_reachable=0
+  while true; do
+    total_pending=0
 
-    for resolver in "${resolvers[@]}"; do
-      txt_value="$(dig +short +time=5 +tries=1 TXT "${resolver}" "${txt_record}" 2>/dev/null | tr -d '"')"
-      dig_rc=$?
-      if [ "${dig_rc}" -eq 0 ]; then
-        public_reachable=1
-      fi
-      log_debug "Domain ${domain}: TXT ${resolver} for ${txt_record}: ${txt_value:-<empty>}"
+    for idx in "${!entry_domains[@]}"; do
+      [ -n "${entry_pending_ns[${idx}]}" ] || continue
 
-      if [ -z "${txt_value}" ] || ! printf '%s\n' "${txt_value}" | grep -Fxq "${expected_txt}"; then
-        missing+=("${resolver}")
+      dom="${entry_domains[${idx}]}"
+      tgt="${entry_targets[${idx}]}"
+      expected_txt="${entry_txts[${idx}]}"
+      txt_record="_acme-challenge.${tgt}"
+      pending_arr=()
+      still_missing=()
+      read -r -a pending_arr <<< "${entry_pending_ns[${idx}]}"
+
+      for resolver in "${pending_arr[@]}"; do
+        if [ "${resolver}" = "__SYSTEM_DNS__" ]; then
+          txt_value="$(dig +short +time=3 +tries=2 TXT "${txt_record}" 2>/dev/null | tr -d '"')"
+          log_debug "Domain ${dom}: TXT system-dns for ${txt_record}: ${txt_value:-<empty>}"
+        else
+          txt_value="$(dig +short +time=3 +tries=2 TXT "${resolver}" "${txt_record}" 2>/dev/null | tr -d '"')"
+          log_debug "Domain ${dom}: TXT ${resolver} for ${txt_record}: ${txt_value:-<empty>}"
+        fi
+
+        if [ -z "${txt_value}" ] || ! printf '%s\n' "${txt_value}" | grep -Fxq "${expected_txt}"; then
+          still_missing+=("${resolver}")
+        fi
+      done
+
+      if [ "${#still_missing[@]}" -eq 0 ]; then
+        entry_pending_ns["${idx}"]=""
+        log_info "Domain ${dom}: Verified TXT record across all authoritative DNS servers."
+      else
+        entry_pending_ns["${idx}"]="${still_missing[*]}"
+        total_pending=$((total_pending + ${#still_missing[@]}))
+        log_debug "Domain ${dom}: Still waiting on ${#still_missing[@]} authoritative DNS server(s): ${still_missing[*]}"
       fi
     done
 
-    if [ "${#missing[@]}" -eq 0 ]; then
-      log_info "Domain ${domain}: Verified TXT record across all ${#resolvers[@]} DNS servers; waiting ${settle_seconds}s for global anycast NS sync..."
+    if [ "${total_pending}" -eq 0 ]; then
+      log_info "Verified TXT record(s) across all authoritative DNS servers; waiting ${settle_seconds}s for global anycast NS sync..."
       sleep "${settle_seconds}"
       return 0
     fi
 
-    # Fallback to system DNS only if external DNS queries are blocked on this network
-    if [ "${public_reachable}" -eq 0 ]; then
-      txt_value="$(dig +short +time=5 +tries=1 TXT "${txt_record}" 2>/dev/null | tr -d '"')"
-      log_debug "Domain ${domain}: TXT system-dns fallback for ${txt_record}: ${txt_value:-<empty>}"
-      if [ -n "${txt_value}" ] && printf '%s\n' "${txt_value}" | grep -Fxq "${expected_txt}"; then
-        log_info "Domain ${domain}: Verified TXT record via system-dns; waiting ${settle_seconds}s for global propagation..."
-        sleep "${settle_seconds}"
-        return 0
-      fi
-    else
-      log_debug "Domain ${domain}: Still waiting on ${#missing[@]}/${#resolvers[@]} DNS servers: ${missing[*]}"
+    now_ts="$(date +%s)"
+    elapsed=$((now_ts - start_ts))
+    if [ "${elapsed}" -ge "${timeout_seconds}" ]; then
+      break
     fi
 
     sleep "${check_interval}"
-    elapsed=$((elapsed + check_interval))
   done
 
-  log_warning "Domain ${domain}: Timed out after ${timeout_seconds}s waiting for full DNS quorum (missing: ${missing[*]:-none}); sleeping ${settle_seconds}s before letting Certbot try."
-  sleep "${settle_seconds}"
+  for idx in "${!entry_domains[@]}"; do
+    if [ -n "${entry_pending_ns[${idx}]}" ]; then
+      log_warning "Domain ${entry_domains[${idx}]}: Timed out after ${timeout_seconds}s waiting for authoritative DNS quorum (missing: ${entry_pending_ns[${idx}]}); letting Certbot proceed."
+    fi
+  done
   return 0
+}
+
+# Verify a single DNS-01 TXT record across authoritative nameservers.
+# Usage: verify_challenge "$domain" "$expected_txt_value" ["$target_domain"]
+function verify_challenge() {
+  local domain="$1"
+  local expected_txt="$2"
+  local target_domain="${3:-$domain}"
+
+  verify_challenges_batch "${domain}|${target_domain}|${expected_txt}"
 }
 
 # Deploy DuckDNS TXT record.
@@ -233,7 +391,7 @@ function deploy_duck_txt_record() {
 
   for ((i = 1; i <= repeat_count; i++)); do
     log_debug "Domain ${domain}: Attempt #${i}: Deploying DuckDNS TXT challenge..."
-    if response="$(curl -s -f -m 15 "https://www.duckdns.org/update?domains=${domain}&token=${duck_token}&txt=${txt_value}&verbose=true")"; then
+    if response="$(curl_secret_cfg 15 "https://www.duckdns.org/update?domains=${domain}&token=${duck_token}&txt=${txt_value}&verbose=true")"; then
       log_debug "Domain ${domain}: DuckDNS TXT update response: ${response}"
       if [[ "${response}" == OK* ]]; then
         failed=0
@@ -249,7 +407,9 @@ function deploy_duck_txt_record() {
     return 1
   fi
 
-  verify_challenge "${verify_domain}" "${txt_value}"
+  if [ "${AUTH_DEFER_VERIFY:-false}" != "true" ]; then
+    verify_challenge "${verify_domain}" "${txt_value}" "${domain}"
+  fi
   return 0
 }
 
@@ -261,7 +421,7 @@ function rm_duck_txt_record() {
   local clear_resp
 
   log_debug "Domain ${domain}: Cleaning up DuckDNS TXT record..."
-  clear_resp="$(curl -s -f -m 15 "https://www.duckdns.org/update?domains=${domain}&token=${duck_token}&txt=removed&clear=true" 2>/dev/null || true)"
+  clear_resp="$(curl_secret_cfg 15 "https://www.duckdns.org/update?domains=${domain}&token=${duck_token}&txt=removed&clear=true" "" 2>/dev/null || true)"
   log_debug "Domain ${domain}: Clear DuckDNS TXT response: ${clear_resp}"
   return 0
 }
@@ -284,10 +444,8 @@ function deploy_dynu_txt_record() {
 
   for ((i = 1; i <= repeat_count; i++)); do
     log_debug "Domain ${domain}: Attempt #${i}: Deploying DynuDNS TXT challenge..."
-    if resp="$(curl -s -f -m 15 -X POST "https://api.dynu.com/v2/dns/${domain_id}/record" \
-      -H "API-Key: ${dynu_token}" \
-      -H "Content-Type: application/json" \
-      --data "${payload}")"; then
+    if resp="$(curl_secret_cfg 15 "https://api.dynu.com/v2/dns/${domain_id}/record" "API-Key: ${dynu_token}" \
+      -X POST -H "Content-Type: application/json" --data "${payload}")"; then
       failed=0
       break
     fi
@@ -302,7 +460,9 @@ function deploy_dynu_txt_record() {
     return 1
   fi
 
-  verify_challenge "${verify_domain}" "${txt_value}"
+  if [ "${AUTH_DEFER_VERIFY:-false}" != "true" ]; then
+    verify_challenge "${verify_domain}" "${txt_value}" "${domain}"
+  fi
   return 0
 }
 
@@ -320,9 +480,8 @@ function rm_dynu_txt_records() {
 
   for ((i = 1; i <= repeat_count; i++)); do
     log_debug "Domain ${domain}: Attempt #${i}: Fetching DynuDNS records..."
-    if raw_resp="$(curl -s -f -m 15 -X GET "https://api.dynu.com/v2/dns/${domain_id}/record" \
-      -H "accept: application/json" \
-      -H "API-Key: ${dynu_token}")"; then
+    if raw_resp="$(curl_secret_cfg 15 "https://api.dynu.com/v2/dns/${domain_id}/record" "API-Key: ${dynu_token}" \
+      -X GET -H "accept: application/json")"; then
       failed=0
       break
     fi
@@ -339,13 +498,13 @@ function rm_dynu_txt_records() {
     | jq -r '.dnsRecords[]? | select(.recordType == "TXT" and .nodeName == "_acme-challenge") | .id // empty' 2>/dev/null)"
   log_debug "Domain ${domain}: _acme-challenge TXT record IDs to delete: ${records:-none}"
 
-  for record in ${records}; do
+  while IFS= read -r record; do
+    [[ "${record}" =~ ^[0-9]+$ ]] || continue
     log_debug "Domain ${domain}: Deleting DynuDNS TXT record ID: ${record}"
-    del_resp="$(curl -s -f -m 15 -X DELETE "https://api.dynu.com/v2/dns/${domain_id}/record/${record}" \
-      -H "API-Key: ${dynu_token}" \
-      -H "accept: application/json" 2>/dev/null || true)"
+    del_resp="$(curl_secret_cfg 15 "https://api.dynu.com/v2/dns/${domain_id}/record/${record}" "API-Key: ${dynu_token}" \
+      -X DELETE -H "accept: application/json" 2>/dev/null || true)"
     log_debug "Domain ${domain}: Record ID ${record} delete response: ${del_resp}"
-  done
+  done <<< "${records}"
 
   return 0
 }
@@ -363,7 +522,7 @@ function deploy_freemyip_txt_record() {
 
   for ((i = 1; i <= repeat_count; i++)); do
     log_debug "Domain ${domain}: Attempt #${i}: Deploying FreeMyIP TXT challenge..."
-    if response="$(curl -s -f -m 15 "https://freemyip.com/update?token=${freemyip_token}&domain=${domain}&txt=${txt_value}")"; then
+    if response="$(curl_secret_cfg 15 "https://freemyip.com/update?token=${freemyip_token}&domain=${domain}&txt=${txt_value}")"; then
       log_debug "Domain ${domain}: FreeMyIP TXT update response: ${response}"
       if [[ -n "${response}" && "${response}" != ERROR* ]]; then
         failed=0
@@ -379,7 +538,9 @@ function deploy_freemyip_txt_record() {
     return 1
   fi
 
-  verify_challenge "${verify_domain}" "${txt_value}"
+  if [ "${AUTH_DEFER_VERIFY:-false}" != "true" ]; then
+    verify_challenge "${verify_domain}" "${txt_value}" "${domain}"
+  fi
   return 0
 }
 
@@ -391,7 +552,7 @@ function rm_freemyip_txt_record() {
   local clear_resp
 
   log_debug "Domain ${domain}: Cleaning up FreeMyIP TXT record..."
-  clear_resp="$(curl -s -f -m 15 "https://freemyip.com/update?token=${freemyip_token}&domain=${domain}&txt=null" 2>/dev/null || true)"
+  clear_resp="$(curl_secret_cfg 15 "https://freemyip.com/update?token=${freemyip_token}&domain=${domain}&txt=null" "" 2>/dev/null || true)"
   log_debug "Domain ${domain}: Clear FreeMyIP TXT response: ${clear_resp}"
   return 0
 }

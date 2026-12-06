@@ -11,24 +11,23 @@
   <img src="https://img.shields.io/badge/Alpine-3.24-0D597F.svg" alt="Alpine 3.24" />
 </p>
 
-Keep multiple Dynamic DNS hostnames synchronized with your public IPv4/IPv6 address and automatically issue & renew a single Let's Encrypt SSL certificate (including wildcards and custom CNAME aliases) for Home Assistant.
+Keep multiple Dynamic DNS hostnames synchronized with your public IPv4/IPv6 address, automatically issue & renew resilient Let's Encrypt SSL certificates (including wildcards and custom CNAME aliases), and monitor everything in Home Assistant via zero-permission **MQTT Discovery**.
 
 ## Features
 
-- **Multi-Provider DDNS:** Update [DuckDNS][duckdns], [DynuDNS][dynudns], and [FreeMyIP][freemyip] together in one add-on.
-- **Automated Let's Encrypt DNS-01 SSL:** Obtain a single SAN certificate covering all configured domains, wildcard subdomains (`*.example...`), and custom CNAME aliases.
-- **Persistent ACME Account State:** Stores Certbot account & lineage state in `/data/letsencrypt` so restarts never burn Let's Encrypt registration rate limits.
-- **Safe Atomic Deployment:** Live certificates in `/ssl/` remain untouched during renewal and are backed up and atomically swapped only after Certbot succeeds.
-- **Staging Mode:** Test DNS-01 configuration against Let's Encrypt staging without hitting production rate limits.
-- **IPv4 & IPv6 Support:** Auto-detects public IPs with fallback providers or accepts static IPs / custom lookup URLs.
+- **Multi-Provider DDNS:** Update [DuckDNS][duckdns], [DynuDNS][dynudns], and [FreeMyIP][freemyip] together in one add-on with IP-change detection, live DNS `dig` drift detection, and 30-minute health heartbeats.
+- **Resilient Certificate Renewal:** Tracks per-provider health (with local WAN-outage protection), gracefully excludes failing providers' domains/wildcards/aliases under `grace_then_skip` so HTTPS never expires due to a single provider outage, and auto-heals once the provider recovers.
+- **Zero-Supervisor-Permission MQTT Observability:** Optional `paho-mqtt` sidecar connects directly to `core-mosquitto` over the HA Docker network (`hassio_api: false`, `homeassistant_api: false`), exposing read-only Device Discovery sensors with LWT availability and diff-before-publish caching (zero HA Recorder DB spam).
+- **Strict Admin-Only MQTT Commands:** Trigger on-demand certificate renewal or DDNS updates via admin-only `mqtt.publish` protected by a constant-time `command_token`, retained-message replay defense, `flock` mutex, cooldown, and a 7-day rolling issuance budget.
+- **Persistent ACME State & Safe Atomic Deployment:** Stores Certbot state in `/data/letsencrypt`, verifies DNS-01 propagation in a single batched pass across each provider's authoritative nameservers (preventing ACME idle keep-alive drops), retries once on transient ACME socket disconnects, and deploys `/ssl/` certificates atomically with `.bak` self-healing.
 
 ## Supported Providers
 
-| Provider | IPv4 / IPv6 DDNS | DNS-01 Challenge | Wildcard Certificates |
-| :--- | :---: | :---: | :---: |
-| [DuckDNS][duckdns] | Yes | Yes | Yes |
-| [DynuDNS][dynudns] | Yes | Yes | Yes |
-| [FreeMyIP][freemyip] | Yes | Yes | Yes |
+| Provider | IPv4 / IPv6 DDNS | DNS-01 Challenge | Wildcard Certificates | Health & MQTT Sensors |
+| :--- | :---: | :---: | :---: | :---: |
+| [DuckDNS][duckdns] | Yes | Yes | Yes | Yes |
+| [DynuDNS][dynudns] | Yes | Yes | Yes | Yes |
+| [FreeMyIP][freemyip] | Yes | Yes | Yes | Yes |
 
 ## Installation
 
@@ -45,7 +44,11 @@ Or add it manually:
 
 ## Documentation
 
-- [Full Configuration & Setup Guide](./multi-ddns-with-cert/DOCS.md)
+- [Add-on Setup & Options Reference](./multi-ddns-with-cert/DOCS.md)
+- [System Architecture](./docs/ARCHITECTURE.md)
+- [MQTT Sensors, Discovery & Admin Commands](./docs/MQTT.md)
+- [Reliability, Graceful Degradation & Recovery](./docs/RELIABILITY.md)
+- [Development & Testing Guide](./docs/DEVELOPMENT.md)
 - [Changelog](./multi-ddns-with-cert/CHANGELOG.md)
 
 ## Credits

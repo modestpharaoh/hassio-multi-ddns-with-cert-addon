@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.0.0
+- **Resilient Provider Health & Degraded Certificate Renewal:** Added per-provider health tracking (`/data/state.json`) with local WAN-outage protection, configurable `unhealthy_provider_policy` (`grace_then_skip` default), coordinated exclusion of unhealthy providers' base/wildcard/alias domains, duplicate-cert loop suppression, and hysteresis-based automatic SAN recovery across restarts.
+- **Authoritative-Only Batched DNS-01 & Transient ACME Retry:** Batched multi-domain DNS-01 verification (`CERTBOT_REMAINING_CHALLENGES`) directly against provider authoritative nameservers with sticky per-NS quorum tracking, plus a single automatic retry on transient ACME socket drops (inspecting only the latest Certbot log slice, with `--max-log-backups 10`).
+- **Zero-Supervisor-Permission MQTT Bridge (`mqtt_bridge.py`):** Added optional thread-safe `py3-paho-mqtt` sidecar connecting directly to `core-mosquitto` (`hassio_api: false`, `homeassistant_api: false`) with Home Assistant Device Discovery (auto-pruning removed providers & clearing stale retained topics), LWT availability, HA birth-message handling, and diff-before-publish `<Provider> Last Change` sensors (zero HA Recorder DB spam).
+- **Strict Admin-Only MQTT Commands & Security Hardening:** Added `force_renew` and `force_ddns` commands over FIFO IPC (`<1s` wakeup) with zero exposed UI buttons, fail-closed `command_token` (`hmac.compare_digest`), retained/oversized payload rejection, `flock` concurrency lock, cooldown, and 7-day rolling production budget; passed DDNS tokens via `curl -K -` stdin (zero `ps aux` exposure), enforced `0600` private key/state permissions & path-traversal guards, validated fetched IPv4/IPv6 responses, and eliminated zombie/FD leaks.
+- **Smart DDNS Scheduling, Docs, Tests & CI/Release Workflows:** Added live DNS `dig` drift detection + 30-minute health heartbeats (`ddns_heartbeat_seconds: 1800`), `stat`-cached certificate inspection, `docs/{ARCHITECTURE,MQTT,RELIABILITY,DEVELOPMENT}.md`, `.gitignore`, `tests/` (Bash + `pytest`), and `.github/workflows/{ci,release}.yml`.
+
 ## 3.0.0
 - **Breaking / Platform:** Updated base image to **Alpine 3.24** with latest stable packages (`certbot`, `openssl`, `bind-tools`, `jq`) and dropped deprecated 32-bit architectures (`armhf`, `i386`), keeping 64-bit (`aarch64`, `amd64`).
 - **Safe Certificate Management:** Fixed the `CERTKEY` rollback crash, kept live `/ssl/` certs untouched during renewal with atomic deployment + `.bak` backups, and added startup recovery if a live cert/key is missing.

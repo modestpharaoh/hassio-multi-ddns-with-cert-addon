@@ -33,8 +33,7 @@ elif [[ "${target_domain}" == *"freemyip.com" ]]; then
 
 else
   if [ -n "${DYNU_TOKEN}" ]; then
-    DOMAINID="$(get_dynu_domain_id "${target_domain}" "${DYNU_TOKEN}")"
-    if [ $? -eq 0 ] && [ -n "${DOMAINID}" ]; then
+    if DOMAINID="$(get_dynu_domain_id "${target_domain}" "${DYNU_TOKEN}")" && [ -n "${DOMAINID}" ]; then
       rm_dynu_txt_records "${target_domain}" "${DYNU_TOKEN}" "${DOMAINID}"
     else
       log_warning "Domain ${domain}: Skipping DynuDNS TXT cleanup (could not resolve domain ID)."
