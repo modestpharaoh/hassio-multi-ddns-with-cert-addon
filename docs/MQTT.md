@@ -110,60 +110,12 @@ data:
 
 ---
 
-## 4. Home Assistant Automation & Dashboard Examples
+## 4. Home Assistant Automations & Dashboard Examples
 
-### Alert Automation: Provider Failure or Degraded Certificate
-```yaml
-alias: "Alert: Multi-DDNS Provider or SSL Certificate Problem"
-trigger:
-  - platform: state
-    entity_id:
-      - binary_sensor.multi_ddns_with_cert_duckdns_update_problem
-      - binary_sensor.multi_ddns_with_cert_dynudns_update_problem
-      - binary_sensor.multi_ddns_with_cert_freemyip_update_problem
-      - binary_sensor.multi_ddns_with_cert_certificate_degraded
-    to: "on"
-    for: "00:10:00"
-action:
-  - action: notify.mobile_app_your_phone
-    data:
-      title: "Multi-DDNS / SSL Alert"
-      message: >
-        {{ trigger.to_state.name }} is ON.
-        Details: {{ trigger.to_state.attributes }}
-```
-
-### Post-Renewal Notification / Optional HA Core Restart Automation
-Because the add-on has zero HA Core API permissions, you control when Home Assistant reloads the new SSL certificate:
-
-```yaml
-alias: "Notify on New SSL Certificate Deployed"
-trigger:
-  - platform: state
-    entity_id: sensor.multi_ddns_with_cert_certificate_last_renewal
-condition:
-  - condition: template
-    value_template: "{{ trigger.from_state.state not in ['unknown', 'unavailable'] }}"
-action:
-  - action: persistent_notification.create
-    data:
-      title: "SSL Certificate Renewed"
-      message: >
-        New SSL certificate deployed ({{ states('sensor.multi_ddns_with_cert_certificate_days_remaining') }} days remaining).
-        Restart Home Assistant Core to load the updated certificate.
-```
-
-### Admin Dashboard Card Example
-```yaml
-type: entities
-title: Multi-DDNS & SSL Health
-entities:
-  - entity: sensor.multi_ddns_with_cert_status
-  - entity: sensor.multi_ddns_with_cert_certificate_status
-  - entity: sensor.multi_ddns_with_cert_certificate_days_remaining
-  - entity: binary_sensor.multi_ddns_with_cert_certificate_degraded
-  - entity: binary_sensor.multi_ddns_with_cert_duckdns_update_problem
-  - entity: binary_sensor.multi_ddns_with_cert_dynudns_update_problem
-  - entity: binary_sensor.multi_ddns_with_cert_freemyip_update_problem
-  - entity: sensor.multi_ddns_with_cert_public_ipv4
-```
+See [docs/AUTOMATIONS.md](./AUTOMATIONS.md) for a full collection of copy-paste Home Assistant automations (modern `triggers:` / `actions:` YAML), including:
+- Safe overnight auto-restart (or tap-to-restart) after a new SSL certificate is deployed
+- Certificate expiry escalation (`<14d` / `<5d`) with a mobile **Force Renew** action
+- Provider outage & degraded-cert alerts with auto-recovery and **Retry DDNS** action
+- Security intrusion alerts on rejected MQTT commands (`rejected_unauthorized` / `rejected_retained`)
+- Add-on offline watchdog (powered by MQTT LWT) and public IPv4 change notifications
+- Ready-to-paste Lovelace admin dashboard card

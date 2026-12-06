@@ -47,6 +47,7 @@ Or add it manually:
 - [Add-on Setup & Options Reference](./multi-ddns-with-cert/DOCS.md)
 - [System Architecture](./docs/ARCHITECTURE.md)
 - [MQTT Sensors, Discovery & Admin Commands](./docs/MQTT.md)
+- [Home Assistant Automations & Notifications](./docs/AUTOMATIONS.md)
 - [Reliability, Graceful Degradation & Recovery](./docs/RELIABILITY.md)
 - [Development & Testing Guide](./docs/DEVELOPMENT.md)
 - [Changelog](./multi-ddns-with-cert/CHANGELOG.md)
