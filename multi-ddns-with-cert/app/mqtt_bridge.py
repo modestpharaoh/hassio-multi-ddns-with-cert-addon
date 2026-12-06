@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +47,7 @@ ALLOWED_CA_CERT_DIR = Path("/ssl")
 
 
 def utc_iso(ts: float | None = None) -> str:
-    dt = datetime.fromtimestamp(ts if ts is not None else time.time(), tz=timezone.utc)
+    dt = datetime.fromtimestamp(ts if ts is not None else time.time(), tz=UTC)
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
