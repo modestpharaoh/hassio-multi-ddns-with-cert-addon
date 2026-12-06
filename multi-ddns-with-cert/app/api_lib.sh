@@ -114,6 +114,60 @@ function get_dynu_domain_id() {
   return 1
 }
 
+# Check whether a domain's live DNS A/AAAA record has drifted from our current public IP(s).
+# Returns 0 if drifted (update needed), 1 if DNS matches (or dig unavailable / resolver unreachable).
+# Usage: domain_ip_drifted "$domain" "$expected_ipv4" "$expected_ipv6"
+function domain_ip_drifted() {
+  local domain="$1"
+  local expected_v4="${2:-}"
+  local expected_v6="${3:-}"
+  local resolver ans
+
+  if ! command -v dig >/dev/null 2>&1; then
+    return 1
+  fi
+
+  if [ -n "${expected_v4}" ]; then
+    ans=""
+    for resolver in "@1.1.1.1" "@8.8.8.8" ""; do
+      if [ -n "${resolver}" ]; then
+        ans="$(dig +short +time=4 +tries=1 A "${resolver}" "${domain}" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' || true)"
+      else
+        ans="$(dig +short +time=4 +tries=1 A "${domain}" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' || true)"
+      fi
+      if [ -n "${ans}" ]; then
+        break
+      fi
+    done
+
+    if [ -n "${ans}" ] && ! printf '%s\n' "${ans}" | grep -Fxq "${expected_v4}"; then
+      log_info "Domain ${domain}: DNS A record drifted (DNS='${ans//$'\n'/,}' != public='${expected_v4}'); triggering update."
+      return 0
+    fi
+  fi
+
+  if [ -n "${expected_v6}" ]; then
+    ans=""
+    for resolver in "@1.1.1.1" "@8.8.8.8" ""; do
+      if [ -n "${resolver}" ]; then
+        ans="$(dig +short +time=4 +tries=1 AAAA "${resolver}" "${domain}" 2>/dev/null | grep -E ':' || true)"
+      else
+        ans="$(dig +short +time=4 +tries=1 AAAA "${domain}" 2>/dev/null | grep -E ':' || true)"
+      fi
+      if [ -n "${ans}" ]; then
+        break
+      fi
+    done
+
+    if [ -n "${ans}" ] && ! printf '%s\n' "${ans}" | grep -Fxqi "${expected_v6}"; then
+      log_info "Domain ${domain}: DNS AAAA record drifted (DNS='${ans//$'\n'/,}' != public='${expected_v6}'); triggering update."
+      return 0
+    fi
+  fi
+
+  return 1
+}
+
 # Discover authoritative nameservers for the domain's parent zone (walking up labels).
 # Usage: get_authoritative_ns "$domain"
 function get_authoritative_ns() {

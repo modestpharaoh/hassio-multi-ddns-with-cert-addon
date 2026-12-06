@@ -1,5 +1,17 @@
 # Changelog
 
+## 4.0.1
+- **30-Minute DDNS Heartbeat Default:** Lowered default `ddns_heartbeat_seconds` from `21600` (6 hours) to `1800` (30 minutes) for faster provider outage detection.
+- **Live DNS Drift Detection (`dig`):** Added per-cycle `domain_ip_drifted` `A`/`AAAA` check (`1.1.1.1` / `8.8.8.8` / system DNS) so any domain whose live DNS record drifts from your public IP is repaired immediately.
+- **Zero-Churn `<Provider> Last Change` MQTT Sensor:** Renamed `<Provider> Last Update` to `<Provider> Last Change` (`last_change`) and only update its timestamp when the IP for that DDNS provider actually changes (or DNS drift is repaired), keeping routine 30-minute heartbeats completely free of Home Assistant Recorder DB writes.
+
+## 4.0.0
+- **Resilient Provider Health & Degraded Certificate Renewal:** Added per-provider health tracking (`/data/state.json`) with local WAN-outage protection, configurable `unhealthy_provider_policy` (`grace_then_skip` default), coordinated exclusion of unhealthy providers' base/wildcard/alias domains, duplicate-cert loop suppression, and hysteresis-based automatic SAN recovery.
+- **Zero-Supervisor-Permission MQTT Bridge (`mqtt_bridge.py`):** Added optional `py3-paho-mqtt` sidecar connecting directly to `core-mosquitto` (`hassio_api: false`, `homeassistant_api: false`) with Home Assistant Device Discovery (auto-pruning removed providers), LWT availability, HA birth-message handling, and diff-before-publish caching (zero HA Recorder DB spam).
+- **Strict Admin-Only MQTT Commands:** Added `force_renew` and `force_ddns` commands over local FIFO IPC (`<1s` wakeup) with zero exposed UI buttons, fail-closed `command_token` (`hmac.compare_digest`), retained-message rejection, `flock` concurrency lock, cooldown, and 7-day rolling production issuance budget (`/data/renewal_history.json`).
+- **Low-I/O Optimizations:** Added `stat` (`mtime:size`) certificate metadata caching (eliminating repeated `openssl` disk reads), write-on-change `/data/state.json`, and IP-change + 6-hour heartbeat DDNS scheduling.
+- **World-Class Docs, Automated Tests & CI/Release Workflows:** Added `docs/{ARCHITECTURE,MQTT,RELIABILITY,DEVELOPMENT}.md`, expanded `.gitignore`, added `tests/` (Bash + `pytest`), and added `.github/workflows/{ci,release}.yml`.
+
 ## 3.0.0
 - **Breaking / Platform:** Updated base image to **Alpine 3.24** with latest stable packages (`certbot`, `openssl`, `bind-tools`, `jq`) and dropped deprecated 32-bit architectures (`armhf`, `i386`), keeping 64-bit (`aarch64`, `amd64`).
 - **Safe Certificate Management:** Fixed the `CERTKEY` rollback crash, kept live `/ssl/` certs untouched during renewal with atomic deployment + `.bak` backups, and added startup recovery if a live cert/key is missing.

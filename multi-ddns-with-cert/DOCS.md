@@ -53,6 +53,10 @@ lets_encrypt:
   keyfile: privkey.pem
   staging: false
   email: you@example.com
+  unhealthy_provider_policy: grace_then_skip
+  degraded_grace_days: 7
+  provider_failure_threshold: 3
+  provider_recovery_threshold: 3
 duck_token: your-duckdns-token
 dynu_token: your-dynu-api-key
 freemyip_token: your-freemyip-token
@@ -68,7 +72,21 @@ aliases:
     alias: my-home.duckdns.org
 wildcard_alias: false
 seconds: 300
+ddns_heartbeat_seconds: 1800
 log_level: info
+mqtt:
+  enabled: false
+  host: core-mosquitto
+  port: 1883
+  username: multi_ddns_cert
+  password: your-mqtt-password
+  tls: false
+  tls_insecure: false
+  discovery_prefix: homeassistant
+  base_topic: multi_ddns_cert
+  allow_force_renew: true
+  command_token: your-long-admin-command-token
+  force_renew_cooldown_seconds: 3600
 ```
 
 ### Home Assistant `configuration.yaml`
@@ -96,6 +114,27 @@ Then restart Home Assistant Core.
 | `keyfile` | `str` | `privkey.pem` | Private key filename written inside `/ssl/`. |
 | `staging` | `bool` | `false` | Optional. Use Let's Encrypt's staging environment for testing without consuming production rate limits. Staging certificates are **not trusted by browsers**. |
 | `email` | `email` | *(unset)* | Optional. Contact email registered with Let's Encrypt for account & certificate notices. If omitted, registers without an email. |
+| `unhealthy_provider_policy` | `str` | `grace_then_skip` | How to handle an unhealthy provider during renewal: `grace_then_skip` (exclude once `<= degraded_grace_days` remain), `always_skip`, or `strict`. |
+| `degraded_grace_days` | `int` (`1–29`) | `7` | Days remaining before `grace_then_skip` excludes an unhealthy provider's domains/wildcards/aliases. |
+| `provider_failure_threshold` | `int` (`1–20`) | `3` | Consecutive DDNS failures (with WAN online) before marking a provider `unhealthy`. |
+| `provider_recovery_threshold` | `int` (`1–20`) | `3` | Consecutive DDNS successes required before auto-healing a previously excluded provider back into the certificate. |
+
+### `mqtt` (Optional — Zero Supervisor Permissions)
+
+Connects directly to your MQTT broker (e.g., the Home Assistant Mosquitto add-on at `core-mosquitto:1883`) to expose read-only Device Discovery health sensors and Strict Admin-Only command triggers (`force_renew` and `force_ddns`). See [docs/MQTT.md](https://github.com/modestpharaoh/hassio-multi-ddns-with-cert-addon/blob/master/docs/MQTT.md) for full setup, ACLs, and automation examples.
+
+| Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `enabled` | `bool` | `false` | Enable the MQTT bridge sidecar. |
+| `host` | `str` | `core-mosquitto` | MQTT broker hostname or IP. |
+| `port` | `port` | `1883` | Broker port (`1883` plain internal or `8883` TLS). |
+| `username` / `password` | `str` / `password` | *(optional)* | Dedicated MQTT broker credentials. |
+| `tls` / `tls_insecure` / `ca_cert` | `bool` / `bool` / `str` | `false` / `false` / `""` | Enable TLS encryption and optional custom CA bundle path. |
+| `discovery_prefix` | `str` | `homeassistant` | Home Assistant MQTT Discovery prefix (`[A-Za-z0-9_-]+`). |
+| `base_topic` | `str` | `multi_ddns_cert` | Base topic prefix for state and admin command topics (`[A-Za-z0-9_-]+`). |
+| `allow_force_renew` | `bool` | `true` | Enable Strict Admin-Only MQTT commands (`force_renew` / `force_ddns`). Fail-closed unless `command_token` is set (`>= 8` chars). |
+| `command_token` | `password` | *(optional)* | Secret token required as payload for admin-only `mqtt.publish` commands (no UI `button` entities are exposed). |
+| `force_renew_cooldown_seconds` | `int` (`900–86400`) | `3600` | Minimum cooldown between production MQTT-triggered renewals (in addition to the 3/week rolling budget). |
 
 ### General & Provider Options
 
@@ -109,7 +148,8 @@ Then restart Home Assistant Core.
 | `wildcard_alias` | `bool` | `false` | Enables `ipv4WildcardAlias` / `ipv6WildcardAlias` when updating DynuDNS IP records. |
 | `ipv4` | `str` | *(auto)* | Optional static IPv4 address or URL returning your plain-text public IPv4. |
 | `ipv6` | `str` | *(auto)* | Optional static IPv6 address or URL returning your plain-text public IPv6. |
-| `seconds` | `int` (`≥ 60`) | `300` | Interval in seconds between DDNS IP checks. |
+| `seconds` | `int` (`≥ 60`) | `300` | Interval in seconds between public IP checks. |
+| `ddns_heartbeat_seconds` | `int` (`300–86400`) | `1800` | Periodic keep-alive DDNS health heartbeat interval (default 30 minutes) when the public IP has not changed and live DNS matches. |
 | `log_level` | `str` | `info` | One of `trace`, `debug`, `info`, `notice`, `warning`, `error`, `fatal`. |
 
 ---

@@ -1,8 +1,8 @@
 {
   "name": "Multi-DDNS-with-cert",
-  "version": "3.0.0",
+  "version": "4.0.1",
   "slug": "multiddnswithcert",
-  "description": "Free Dynamic DNS via DuckDNS, DynuDNS, and FreeMyIP with automated Let's Encrypt SSL certificates",
+  "description": "Free Dynamic DNS via DuckDNS, DynuDNS, and FreeMyIP with resilient Let's Encrypt SSL certificates and optional MQTT observability",
   "url": "https://github.com/modestpharaoh/hassio-multi-ddns-with-cert-addon",
   "arch": [
     "aarch64",
@@ -10,6 +10,8 @@
   ],
   "startup": "services",
   "init": false,
+  "hassio_api": false,
+  "homeassistant_api": false,
   "map": [
     "ssl:rw"
   ],
@@ -18,13 +20,29 @@
       "accept_terms": false,
       "certfile": "fullchain.pem",
       "keyfile": "privkey.pem",
-      "staging": false
+      "staging": false,
+      "unhealthy_provider_policy": "grace_then_skip",
+      "degraded_grace_days": 7,
+      "provider_failure_threshold": 3,
+      "provider_recovery_threshold": 3
     },
     "domains": [],
     "aliases": [],
     "wildcard_alias": false,
     "seconds": 300,
-    "log_level": "info"
+    "ddns_heartbeat_seconds": 1800,
+    "log_level": "info",
+    "mqtt": {
+      "enabled": false,
+      "host": "core-mosquitto",
+      "port": 1883,
+      "tls": false,
+      "tls_insecure": false,
+      "discovery_prefix": "homeassistant",
+      "base_topic": "multi_ddns_cert",
+      "allow_force_renew": true,
+      "force_renew_cooldown_seconds": 3600
+    }
   },
   "schema": {
     "lets_encrypt": {
@@ -32,7 +50,11 @@
       "certfile": "str",
       "keyfile": "str",
       "staging": "bool?",
-      "email": "email?"
+      "email": "email?",
+      "unhealthy_provider_policy": "list(grace_then_skip|always_skip|strict)?",
+      "degraded_grace_days": "int(1,29)?",
+      "provider_failure_threshold": "int(1,20)?",
+      "provider_recovery_threshold": "int(1,20)?"
     },
     "ipv4": "str?",
     "ipv6": "str?",
@@ -50,6 +72,22 @@
     ],
     "wildcard_alias": "bool",
     "seconds": "int(60,)",
-    "log_level": "list(trace|debug|info|notice|warning|error|fatal)?"
+    "ddns_heartbeat_seconds": "int(300,86400)?",
+    "log_level": "list(trace|debug|info|notice|warning|error|fatal)?",
+    "mqtt": {
+      "enabled": "bool?",
+      "host": "str?",
+      "port": "port?",
+      "username": "str?",
+      "password": "password?",
+      "tls": "bool?",
+      "tls_insecure": "bool?",
+      "ca_cert": "str?",
+      "discovery_prefix": "str?",
+      "base_topic": "str?",
+      "allow_force_renew": "bool?",
+      "command_token": "password?",
+      "force_renew_cooldown_seconds": "int(900,86400)?"
+    }
   }
 }

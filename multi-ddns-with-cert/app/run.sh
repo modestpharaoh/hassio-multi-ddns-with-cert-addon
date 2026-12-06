@@ -7,33 +7,49 @@ export __BASHIO_LOG_TIMESTAMP="%y-%m-%d %T"
 # Ensure bashio's internal numeric LOG_LEVEL env var is never polluted by a string value
 unset LOG_LEVEL
 
+ADDON_VERSION="4.0.1"
 ADDON_LOG_LEVEL="info"
 if bashio::config.has_value 'log_level'; then
   ADDON_LOG_LEVEL="$(bashio::config 'log_level')"
   bashio::log.level "${ADDON_LOG_LEVEL}"
 fi
-export ADDON_LOG_LEVEL
+export ADDON_VERSION ADDON_LOG_LEVEL
 
-bashio::log.info "Starting Multi-DDNS-with-cert v3.0.0..."
+bashio::log.info "Starting Multi-DDNS-with-cert v${ADDON_VERSION}..."
 
 # shellcheck source=/api_lib.sh
 source /api_lib.sh
+# shellcheck source=/state_lib.sh
+source /state_lib.sh
 
 set +e
 
-# Persistent Let's Encrypt directory (survives container restarts/upgrades)
+# Persistent storage paths (survive container restarts & upgrades)
 LE_DIR="/data/letsencrypt"
 LE_WORK_DIR="${LE_DIR}/work"
 LE_LOGS_DIR="${LE_DIR}/logs"
+STATE_FILE="/data/state.json"
+RENEWAL_HISTORY_FILE="/data/renewal_history.json"
+OPTIONS_FILE="/data/options.json"
 CERT_DIR="/ssl"
 
+# Runtime IPC paths (ephemeral container tmpfs/run)
+IPC_DIR="/run/addon"
+CMD_FIFO="${IPC_DIR}/cmd.fifo"
+RENEW_LOCK_FILE="${IPC_DIR}/renew.lock"
+
 # Renewal intervals (seconds)
-RENEW_CHECK_INTERVAL=43200    # 12 hours when healthy
-RENEW_RETRY_INTERVAL=10800    # 3 hours after a failure
-WILDCARD_EXPAND_DELAY=120     # 2 minutes for DNS TTL expiry before wildcard challenge
+RENEW_CHECK_INTERVAL=43200      # 12 hours when healthy
+RENEW_RETRY_INTERVAL=10800      # 3 hours after a failure
+RECOVERY_EXPAND_COOLDOWN=21600  # 6 hours anti-flapping cooldown for auto-healing expansion
+WILDCARD_EXPAND_DELAY=120       # 2 minutes for DNS TTL expiry before wildcard challenge
+PROD_WEEKLY_BUDGET=3            # Safety margin below Let's Encrypt's 5/week duplicate limit
 
 LE_UPDATE=0
 LE_UPDATE_SUCCESS=false
+LAST_DDNS_HEARTBEAT=0
+LAST_DEGRADED_RECOVERY_ATTEMPT=0
+MQTT_BRIDGE_PID=""
 
 # Read configuration safely
 if bashio::config.has_value 'ipv4'; then IPV4="$(bashio::config 'ipv4')"; else IPV4="https://ipv4.text.wtfismyip.com"; fi
@@ -51,6 +67,11 @@ DUCK_TOKEN=""
 if bashio::config.has_value 'duck_token'; then DUCK_TOKEN="$(bashio::config 'duck_token')"; fi
 
 WAIT_TIME="$(bashio::config 'seconds')"
+DDNS_HEARTBEAT_SECONDS=1800
+if bashio::config.has_value 'ddns_heartbeat_seconds'; then
+  DDNS_HEARTBEAT_SECONDS="$(bashio::config 'ddns_heartbeat_seconds')"
+fi
+
 WILDCARD="$(bashio::config 'wildcard_alias')"
 CERTFILE="$(bashio::config 'lets_encrypt.certfile')"
 KEYFILE="$(bashio::config 'lets_encrypt.keyfile')"
@@ -65,35 +86,110 @@ if bashio::config.has_value 'lets_encrypt.email'; then
   LE_EMAIL="$(bashio::config 'lets_encrypt.email')"
 fi
 
+UNHEALTHY_PROVIDER_POLICY="grace_then_skip"
+if bashio::config.has_value 'lets_encrypt.unhealthy_provider_policy'; then
+  UNHEALTHY_PROVIDER_POLICY="$(bashio::config 'lets_encrypt.unhealthy_provider_policy')"
+fi
+
+DEGRADED_GRACE_DAYS=7
+if bashio::config.has_value 'lets_encrypt.degraded_grace_days'; then
+  DEGRADED_GRACE_DAYS="$(bashio::config 'lets_encrypt.degraded_grace_days')"
+fi
+
+PROVIDER_FAILURE_THRESHOLD=3
+if bashio::config.has_value 'lets_encrypt.provider_failure_threshold'; then
+  PROVIDER_FAILURE_THRESHOLD="$(bashio::config 'lets_encrypt.provider_failure_threshold')"
+fi
+
+PROVIDER_RECOVERY_THRESHOLD=3
+if bashio::config.has_value 'lets_encrypt.provider_recovery_threshold'; then
+  PROVIDER_RECOVERY_THRESHOLD="$(bashio::config 'lets_encrypt.provider_recovery_threshold')"
+fi
+
+MQTT_ENABLED=false
+if bashio::config.true 'mqtt.enabled'; then
+  MQTT_ENABLED=true
+fi
+
 CERT_NAME="hass-cert"
 if [ "${STAGING}" = true ]; then
   CERT_NAME="hass-cert-staging"
 fi
 
-# Export values needed by Certbot hook scripts
+# Export values needed by Certbot hook scripts and MQTT bridge
 export Dynu_Token="${DYNU_TOKEN}"
 export Freemyip_Token="${FREEMYIP_TOKEN}"
 export Duck_Token="${DUCK_TOKEN}"
 export LE_DIR CERT_DIR CERTFILE KEYFILE CERT_NAME
+export STATE_FILE RENEWAL_HISTORY_FILE OPTIONS_FILE CMD_FIFO RENEW_LOCK_FILE
 
 bashio::log.debug "Dynu Token: $([ -n "${Dynu_Token}" ] && echo "configured" || echo "not configured")"
 bashio::log.debug "FreeMyIP Token: $([ -n "${Freemyip_Token}" ] && echo "configured" || echo "not configured")"
 bashio::log.debug "DuckDNS Token: $([ -n "${Duck_Token}" ] && echo "configured" || echo "not configured")"
+bashio::log.debug "Policy: ${UNHEALTHY_PROVIDER_POLICY}, grace=${DEGRADED_GRACE_DAYS}d, fail_thresh=${PROVIDER_FAILURE_THRESHOLD}, recover_thresh=${PROVIDER_RECOVERY_THRESHOLD}, mqtt=${MQTT_ENABLED}"
 
 prv_ipv4=""
 prv_ipv6=""
 ipv4=""
 ipv6=""
+wan_ok=true
+ip_changed=false
+
+# Cached certificate metadata (re-parsed via openssl ONLY when stat mtime:size changes)
+_CERT_CACHE_FINGERPRINT=""
 cert_domains_array=()
+is_staging=0
+expiry_epoch=0
+expiry_iso=""
+one_month=0
+
+# Configured domains & working arrays
 domains_array=()
 main_domains_array=()
 domain_args=()
 main_domain_args=()
 raw_domains=()
-is_staging=0
-expiry_epoch=0
-one_month=0
-domains_in_cert_match=false
+effective_domains_array=()
+effective_main_domains_array=()
+effective_domain_args=()
+effective_main_domain_args=()
+excluded_domains_array=()
+
+# Notify MQTT bridge immediately whenever state.json is updated
+function notify_mqtt_bridge() {
+  if [ -n "${MQTT_BRIDGE_PID}" ] && kill -0 "${MQTT_BRIDGE_PID}" 2>/dev/null; then
+    kill -USR1 "${MQTT_BRIDGE_PID}" 2>/dev/null || true
+  fi
+}
+
+function flush_and_notify() {
+  if state_flush_if_changed; then
+    notify_mqtt_bridge
+  fi
+}
+
+# Start or restart the optional zero-permission Python MQTT bridge
+function ensure_mqtt_bridge() {
+  if [ "${MQTT_ENABLED}" != true ]; then
+    return 0
+  fi
+  if [ -n "${MQTT_BRIDGE_PID}" ] && kill -0 "${MQTT_BRIDGE_PID}" 2>/dev/null; then
+    return 0
+  fi
+  bashio::log.info "Starting zero-permission MQTT bridge..."
+  python3 /mqtt_bridge.py &
+  MQTT_BRIDGE_PID=$!
+}
+
+function cleanup_on_exit() {
+  bashio::log.info "Shutting down Multi-DDNS-with-cert..."
+  if [ -n "${MQTT_BRIDGE_PID}" ] && kill -0 "${MQTT_BRIDGE_PID}" 2>/dev/null; then
+    kill -TERM "${MQTT_BRIDGE_PID}" 2>/dev/null || true
+    wait "${MQTT_BRIDGE_PID}" 2>/dev/null || true
+  fi
+  exit 0
+}
+trap cleanup_on_exit SIGTERM SIGINT
 
 # Restore missing live certificate files from .bak if a previous crash left them incomplete
 function recover_missing_certs_from_backup() {
@@ -113,6 +209,8 @@ function recover_missing_certs_from_backup() {
 
 # Fetch current public IPv4 and IPv6 addresses
 function get_public_ip() {
+  ip_changed=false
+
   if [[ "${IPV4}" != *://* ]]; then
     ipv4="${IPV4}"
   else
@@ -132,11 +230,19 @@ function get_public_ip() {
   bashio::log.debug "ipv4: ${ipv4}"
   bashio::log.debug "ipv6: ${ipv6}"
 
+  if [ -z "${ipv4}" ] && [ -z "${ipv6}" ]; then
+    wan_ok=false
+    bashio::log.warning "Failed to detect both public IPv4 and IPv6 (possible local WAN outage)."
+  else
+    wan_ok=true
+  fi
+
   if [ -z "${ipv4}" ]; then
     bashio::log.warning "Failed to get the current public IPv4!"
   elif [ "${ipv4}" != "${prv_ipv4}" ]; then
     bashio::log.info "IPv4 changed from '${prv_ipv4}' to '${ipv4}'"
     prv_ipv4="${ipv4}"
+    ip_changed=true
   fi
 
   if [ -z "${ipv6}" ]; then
@@ -144,30 +250,44 @@ function get_public_ip() {
   elif [ "${ipv6}" != "${prv_ipv6}" ]; then
     bashio::log.info "IPv6 changed from '${prv_ipv6}' to '${ipv6}'"
     prv_ipv6="${ipv6}"
+    ip_changed=true
   fi
+
+  state_set_network "${ipv4}" "${ipv6}" "${wan_ok}"
 }
 
-# Inspect domains and staging status of the currently deployed certificate
-function get_current_cert_domains() {
+# Parse /ssl/${CERTFILE} via openssl ONLY when (mtime:size) changes or --force is passed
+function refresh_cert_cache() {
+  local force="${1:-}"
   local cert_path="${CERT_DIR}/${CERTFILE}"
-  local cert_details=""
-  local cert_domains=""
+  local key_path="${CERT_DIR}/${KEYFILE}"
+  local current_fp="missing"
 
+  if [ -f "${cert_path}" ] && [ -f "${key_path}" ]; then
+    current_fp="$(stat -c '%Y:%s' "${cert_path}" 2>/dev/null || echo '0:0')|$(stat -c '%Y:%s' "${key_path}" 2>/dev/null || echo '0:0')"
+  fi
+
+  if [ "${force}" != "--force" ] && [ "${current_fp}" = "${_CERT_CACHE_FINGERPRINT}" ]; then
+    return 0
+  fi
+
+  _CERT_CACHE_FINGERPRINT="${current_fp}"
   cert_domains_array=()
   is_staging=0
+  expiry_epoch=0
+  expiry_iso=""
 
-  bashio::log.debug "Inspecting certificate at: ${cert_path}"
-  if [ ! -f "${cert_path}" ]; then
-    bashio::log.debug "Certificate file does not exist yet: ${cert_path}"
+  if [ "${current_fp}" = "missing" ]; then
+    bashio::log.debug "Certificate or private key missing in ${CERT_DIR}."
     return 1
   fi
 
+  local cert_details cert_domains enddate_output expiration_date d
   if ! cert_details="$(openssl x509 -in "${cert_path}" -noout -text 2>/dev/null)"; then
     bashio::log.warning "Failed to parse existing certificate at ${cert_path}"
     return 1
   fi
 
-  # Extract all DNS SAN entries cleanly
   cert_domains="$(printf '%s\n' "${cert_details}" \
     | grep -oE 'DNS:[^,[:space:]]+' \
     | sed 's/^DNS://' \
@@ -183,9 +303,35 @@ function get_current_cert_domains() {
     is_staging=0
   fi
 
-  bashio::log.debug "Current cert domains: ${cert_domains_array[*]:-none}"
-  bashio::log.debug "Current cert is_staging: ${is_staging}"
+  if enddate_output="$(openssl x509 -in "${cert_path}" -noout -enddate 2>/dev/null)"; then
+    expiration_date="${enddate_output#notAfter=}"
+    if [ -n "${expiration_date}" ]; then
+      expiry_epoch="$(date -D "%b %d %H:%M:%S %Y GMT" -d "${expiration_date}" +"%s" 2>/dev/null \
+        || date -d "${expiration_date}" +"%s" 2>/dev/null \
+        || echo 0)"
+      if [ "${expiry_epoch}" -gt 0 ]; then
+        expiry_iso="$(date -u -d "@${expiry_epoch}" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")"
+      fi
+    fi
+  fi
+
+  bashio::log.debug "Parsed cert cache (fp=${current_fp}): domains=${cert_domains_array[*]:-none}, staging=${is_staging}, expiry=${expiry_epoch}"
   return 0
+}
+
+# Compute remaining integer days purely in memory from cached expiry_epoch
+function get_cert_days_remaining() {
+  if [ "${expiry_epoch}" -le 0 ]; then
+    echo ""
+    return 1
+  fi
+  local now_s diff
+  now_s="$(date +%s)"
+  diff=$(( (expiry_epoch - now_s) / 86400 ))
+  if [ "${diff}" -lt 0 ]; then
+    diff=0
+  fi
+  echo "${diff}"
 }
 
 # Build domain arrays from /data/options.json safely (without glob expansion on wildcards)
@@ -206,8 +352,8 @@ function get_domains_arrays() {
 
     while IFS= read -r alias_domain; do
       [ -n "${alias_domain}" ] && all_domains_raw+=("${alias_domain}")
-    done < <(jq -r --arg dom "${d}" '.aliases[]? | select(.alias == $dom) | .domain // empty' /data/options.json 2>/dev/null)
-  done < <(jq -r '.domains[]? // empty' /data/options.json 2>/dev/null)
+    done < <(jq -r --arg dom "${d}" '.aliases[]? | select(.alias == $dom) | .domain // empty' "${OPTIONS_FILE}" 2>/dev/null)
+  done < <(jq -r '.domains[]? // empty' "${OPTIONS_FILE}" 2>/dev/null)
 
   if [ "${#all_domains_raw[@]}" -gt 0 ]; then
     while IFS= read -r d; do
@@ -225,73 +371,38 @@ function get_domains_arrays() {
   bashio::log.debug "Configured main_domains_array: ${main_domains_array[*]:-none}"
 }
 
-# Compare deployed certificate domains against configured domains
-function check_domains_match() {
-  get_current_cert_domains
-  domains_in_cert_match=true
-
+# Check if cached cert_domains_array matches a target domain list passed as arguments
+function cert_matches_domain_list() {
   if [ ! -f "${CERT_DIR}/${CERTFILE}" ] || [ ! -f "${CERT_DIR}/${KEYFILE}" ]; then
-    domains_in_cert_match=false
     return 1
   fi
 
-  if [ "${#cert_domains_array[@]}" -ne "${#domains_array[@]}" ]; then
-    domains_in_cert_match=false
+  if [ "${#cert_domains_array[@]}" -ne "$#" ]; then
     return 1
   fi
 
-  local cert_domain cfg_domain found
-  for cfg_domain in "${domains_array[@]}"; do
+  local target_domain cert_domain found
+  for target_domain in "$@"; do
     found=false
     for cert_domain in "${cert_domains_array[@]}"; do
-      if [ "${cert_domain}" = "${cfg_domain}" ]; then
+      if [ "${cert_domain}" = "${target_domain}" ]; then
         found=true
         break
       fi
     done
     if [ "${found}" = false ]; then
-      domains_in_cert_match=false
       return 1
     fi
   done
-
   return 0
 }
 
-# Epoch time 30 days from now
 function get_month_epoch() {
   local current_time
   current_time="$(date +%s)"
   one_month=$((current_time + 30 * 24 * 60 * 60))
 }
 
-# Get expiry epoch of the currently deployed certificate
-function get_cert_expiry() {
-  local cert_path="${CERT_DIR}/${CERTFILE}"
-  local enddate_output=""
-  local expiration_date=""
-
-  expiry_epoch=0
-  if [ ! -f "${cert_path}" ]; then
-    return 1
-  fi
-
-  if ! enddate_output="$(openssl x509 -in "${cert_path}" -noout -enddate 2>/dev/null)"; then
-    return 1
-  fi
-
-  expiration_date="${enddate_output#notAfter=}"
-  if [ -n "${expiration_date}" ]; then
-    expiry_epoch="$(date -D "%b %d %H:%M:%S %Y GMT" -d "${expiration_date}" +"%s" 2>/dev/null \
-      || date -d "${expiration_date}" +"%s" 2>/dev/null \
-      || echo 0)"
-    return 0
-  fi
-
-  return 1
-}
-
-# Check whether the deployed certificate matches staging/production config
 function is_staging_mismatch() {
   if [ ! -f "${CERT_DIR}/${CERTFILE}" ]; then
     return 1
@@ -305,49 +416,46 @@ function is_staging_mismatch() {
   return 1
 }
 
-# Perform Let's Encrypt certificate issuance / renewal
-function le_renew() {
-  if [ "${#domains_array[@]}" -eq 0 ]; then
-    bashio::log.warning "No domains configured; skipping Let's Encrypt renewal."
-    LE_UPDATE="$(date +%s)"
-    LE_UPDATE_SUCCESS=true
-    return 0
+# Sync certificate section of /data/state.json from cached cert metadata
+function sync_cert_state() {
+  local override_status="${1:-}"
+  local last_result="${2:-}"
+  local last_success="${3:-__KEEP__}"
+
+  local days_rem=""
+  days_rem="$(get_cert_days_remaining || true)"
+
+  local domains_json excluded_json cert_status
+  domains_json="$(array_to_json "${cert_domains_array[@]}")"
+  excluded_json="$(array_to_json "${excluded_domains_array[@]}")"
+
+  if [ -n "${override_status}" ]; then
+    cert_status="${override_status}"
+  elif [ ! -f "${CERT_DIR}/${CERTFILE}" ] || [ ! -f "${CERT_DIR}/${KEYFILE}" ]; then
+    cert_status="missing"
+  elif [ "${#excluded_domains_array[@]}" -gt 0 ]; then
+    cert_status="degraded"
+  elif [ "${is_staging}" -eq 1 ]; then
+    cert_status="staging"
+  elif [ -n "${days_rem}" ] && [ "${days_rem}" -lt 30 ]; then
+    cert_status="expiring_soon"
+  else
+    cert_status="valid"
   fi
 
-  mkdir -p "${LE_DIR}" "${LE_WORK_DIR}" "${LE_LOGS_DIR}"
+  state_set_certificate \
+    "${cert_status}" \
+    "${STAGING}" \
+    "${expiry_iso}" \
+    "${days_rem}" \
+    "${domains_json}" \
+    "${excluded_json}" \
+    "${last_result}" \
+    "${last_success}"
+}
 
-  check_domains_match
-  get_cert_expiry
-  get_month_epoch
-
-  bashio::log.debug "Certificate expires at epoch: ${expiry_epoch}"
-  bashio::log.debug "Renewal threshold epoch (+30d): ${one_month}"
-
-  local staging_mismatch=false
-  if is_staging_mismatch; then
-    staging_mismatch=true
-  fi
-
-  # Skip renewal if cert & key exist, domains match, staging matches, and expiry >= 30 days
-  if [ "${expiry_epoch}" -ge "${one_month}" ] \
-     && [ "${domains_in_cert_match}" = true ] \
-     && [ "${staging_mismatch}" = false ]; then
-    bashio::log.debug "Certificate is valid for more than 30 days and matches configured domains. Skipping renewal."
-    LE_UPDATE="$(date +%s)"
-    LE_UPDATE_SUCCESS=true
-    return 0
-  fi
-
-  if [ "${domains_in_cert_match}" = false ]; then
-    bashio::log.info "Certificate is missing or domains do not match configuration; renewal required."
-  fi
-  if [ "${staging_mismatch}" = true ]; then
-    bashio::log.info "Certificate environment (staging=${is_staging}) does not match config (staging=${STAGING}); renewal required."
-  fi
-  if [ "${expiry_epoch}" -lt "${one_month}" ]; then
-    bashio::log.info "Certificate expires in less than 30 days (or is missing); renewal required."
-  fi
-
+# Run Certbot for the currently populated effective_*_args arrays
+function run_certbot_for_effective_domains() {
   local certbot_common_args=(
     "certonly"
     "--manual"
@@ -374,74 +482,511 @@ function le_renew() {
   fi
 
   local has_wildcards=false
-  if [ "${#domain_args[@]}" -gt "${#main_domain_args[@]}" ]; then
+  if [ "${#effective_domain_args[@]}" -gt "${#effective_main_domain_args[@]}" ]; then
     has_wildcards=true
   fi
 
   # Case 1: Only base domains OR only wildcard domains -> single Certbot run
-  if [ "${has_wildcards}" = false ] || [ "${#main_domain_args[@]}" -eq 0 ]; then
-    bashio::log.info "Requesting certificate for domains: ${domains_array[*]}"
+  if [ "${has_wildcards}" = false ] || [ "${#effective_main_domain_args[@]}" -eq 0 ]; then
+    bashio::log.info "Requesting certificate for domains: ${effective_domains_array[*]}"
     certbot "${certbot_common_args[@]}" \
       --force-renewal \
       --deploy-hook /deploy_hook.sh \
-      "${domain_args[@]}"
-    local exit_code=$?
-
-    LE_UPDATE="$(date +%s)"
-    if [ "${exit_code}" -ne 0 ]; then
-      bashio::log.warning "Certbot renewal failed with exit code ${exit_code}. Existing certificates in ${CERT_DIR} were preserved. Will retry in 3 hours."
-      LE_UPDATE_SUCCESS=false
-      return 1
-    fi
-
-    LE_UPDATE_SUCCESS=true
-    bashio::log.info "Successfully renewed and deployed certificate for: ${domains_array[*]}"
-    return 0
+      "${effective_domain_args[@]}"
+    return $?
   fi
 
-  # Case 2: Both base domains and wildcards -> two-step issuance so single-TXT providers
-  # (DuckDNS, FreeMyIP) do not overwrite concurrent _acme-challenge tokens for base + wildcard.
-  bashio::log.info "Step 1/2: Requesting certificate for base domains: ${main_domains_array[*]}"
+  # Case 2: Both base domains and wildcards -> two-step issuance
+  bashio::log.info "Step 1/2: Requesting certificate for base domains: ${effective_main_domains_array[*]}"
   certbot "${certbot_common_args[@]}" \
     --force-renewal \
-    "${main_domain_args[@]}"
+    "${effective_main_domain_args[@]}"
   local step1_exit=$?
 
   if [ "${step1_exit}" -ne 0 ]; then
-    bashio::log.warning "Certbot base-domain renewal failed with exit code ${step1_exit}. Existing certificates in ${CERT_DIR} were preserved. Will retry in 3 hours."
-    LE_UPDATE="$(date +%s)"
-    LE_UPDATE_SUCCESS=false
-    return 1
+    bashio::log.warning "Certbot base-domain renewal failed with exit code ${step1_exit}."
+    return "${step1_exit}"
   fi
 
   bashio::log.info "Step 1/2 succeeded. Waiting ${WILDCARD_EXPAND_DELAY}s for DNS caches to clear before expanding with wildcards..."
   sleep "${WILDCARD_EXPAND_DELAY}"
 
-  bashio::log.info "Step 2/2: Expanding certificate to include wildcard domains: ${domains_array[*]}"
+  bashio::log.info "Step 2/2: Expanding certificate to include wildcard domains: ${effective_domains_array[*]}"
   certbot "${certbot_common_args[@]}" \
     --expand \
     --force-renewal \
     --deploy-hook /deploy_hook.sh \
-    "${domain_args[@]}"
+    "${effective_domain_args[@]}"
   local step2_exit=$?
 
-  LE_UPDATE="$(date +%s)"
   if [ "${step2_exit}" -ne 0 ]; then
-    bashio::log.warning "Certbot wildcard expansion failed with exit code ${step2_exit}. Will retry in 3 hours."
-    # If no live cert exists at all yet (first-time setup), deploy the base-domain cert as a safe fallback
+    bashio::log.warning "Certbot wildcard expansion failed with exit code ${step2_exit}."
     if [ ! -f "${CERT_DIR}/${CERTFILE}" ] || [ ! -f "${CERT_DIR}/${KEYFILE}" ]; then
-      bashio::log.warning "No existing live certificate found in ${CERT_DIR}; deploying base-domain certificate as a temporary fallback."
+      bashio::log.warning "No existing live certificate found in ${CERT_DIR}; deploying base-domain certificate as temporary fallback."
       RENEWED_LINEAGE="${LE_DIR}/live/${CERT_NAME}" /deploy_hook.sh
     else
       bashio::log.info "Existing live certificates in ${CERT_DIR} were preserved untouched."
     fi
+    return "${step2_exit}"
+  fi
+
+  return 0
+}
+
+# Resilient Let's Encrypt certificate issuance / renewal orchestrator
+# Usage: le_renew [force(true|false)]
+function le_renew() {
+  local force_mode="${1:-false}"
+
+  if [ "${#domains_array[@]}" -eq 0 ]; then
+    bashio::log.warning "No domains configured; skipping Let's Encrypt renewal."
+    LE_UPDATE="$(date +%s)"
+    LE_UPDATE_SUCCESS=true
+    return 0
+  fi
+
+  # Concurrency guard via flock
+  exec 9>"${RENEW_LOCK_FILE}"
+  if ! flock -n 9; then
+    bashio::log.warning "Certificate renewal already in progress; skipping concurrent request."
+    return 2
+  fi
+
+  mkdir -p "${LE_DIR}" "${LE_WORK_DIR}" "${LE_LOGS_DIR}"
+  chmod 700 "${LE_DIR}" 2>/dev/null || true
+
+  refresh_cert_cache
+  get_month_epoch
+
+  local days_rem=""
+  days_rem="$(get_cert_days_remaining || true)"
+  local cert_missing=false
+  if [ ! -f "${CERT_DIR}/${CERTFILE}" ] || [ ! -f "${CERT_DIR}/${KEYFILE}" ]; then
+    cert_missing=true
+  fi
+
+  local staging_mismatch=false
+  if is_staging_mismatch; then
+    staging_mismatch=true
+  fi
+
+  # Check whether any configured provider is currently unhealthy
+  compute_effective_domains "true" "${OPTIONS_FILE}" "${domains_array[@]}"
+  local unhealthy_excluded_count="${#excluded_domains_array[@]}"
+
+  # Apply unhealthy_provider_policy
+  local allow_exclude="false"
+  if [ "${unhealthy_excluded_count}" -gt 0 ]; then
+    case "${UNHEALTHY_PROVIDER_POLICY}" in
+      strict)
+        allow_exclude="false"
+        compute_effective_domains "false" "${OPTIONS_FILE}" "${domains_array[@]}"
+        ;;
+      always_skip)
+        allow_exclude="true"
+        ;;
+      grace_then_skip|*)
+        if [ "${cert_missing}" = true ] \
+           || [ "${force_mode}" = true ] \
+           || [ -z "${days_rem}" ] \
+           || [ "${days_rem}" -le "${DEGRADED_GRACE_DAYS}" ]; then
+          allow_exclude="true"
+          bashio::log.warning "Degraded renewal triggered (policy=${UNHEALTHY_PROVIDER_POLICY}, days_remaining=${days_rem:-0}, excluded=${excluded_domains_array[*]})."
+        else
+          # Cert still has > grace_days left: defer shrinking SANs and retry in 3h
+          if [ "${expiry_epoch}" -lt "${one_month}" ] || [ "${staging_mismatch}" = true ]; then
+            bashio::log.warning "Provider(s) unhealthy (${excluded_domains_array[*]}), but certificate still has ${days_rem}d (> ${DEGRADED_GRACE_DAYS}d grace). Deferring renewal for 3 hours."
+            LE_UPDATE="$(date +%s)"
+            LE_UPDATE_SUCCESS=false
+            sync_cert_state "" "deferred_unhealthy_provider"
+            flush_and_notify
+            flock -u 9
+            return 1
+          fi
+          # Cert still valid > 30d and matches configured domains: no action needed yet
+          compute_effective_domains "false" "${OPTIONS_FILE}" "${domains_array[@]}"
+          excluded_domains_array=()
+          allow_exclude="false"
+        fi
+        ;;
+    esac
+  else
+    excluded_domains_array=()
+  fi
+
+  # Guard: never run Certbot if ALL configured providers are unhealthy
+  if [ "${#effective_domains_array[@]}" -eq 0 ]; then
+    bashio::log.error "All configured DDNS providers are unhealthy; preserving existing certificates in ${CERT_DIR} and retrying in 3 hours."
+    LE_UPDATE="$(date +%s)"
     LE_UPDATE_SUCCESS=false
+    state_set_addon_status "error"
+    sync_cert_state "" "blocked_all_providers_unhealthy"
+    flush_and_notify
+    flock -u 9
     return 1
   fi
 
+  # Compare live cert against effective_domains_array (prevents duplicate degraded cert loops!)
+  local matches_effective=false
+  if cert_matches_domain_list "${effective_domains_array[@]}"; then
+    matches_effective=true
+  fi
+
+  if [ "${force_mode}" != true ] \
+     && [ "${cert_missing}" = false ] \
+     && [ "${expiry_epoch}" -ge "${one_month}" ] \
+     && [ "${matches_effective}" = true ] \
+     && [ "${staging_mismatch}" = false ]; then
+    bashio::log.debug "Certificate is valid for >= 30 days and matches effective domains (${effective_domains_array[*]}). Skipping renewal."
+    LE_UPDATE="$(date +%s)"
+    LE_UPDATE_SUCCESS=true
+    sync_cert_state
+    flush_and_notify
+    flock -u 9
+    return 0
+  fi
+
+  # Check 7-day rolling production issuance budget for forced or recovery renewals
+  local now_s
+  now_s="$(date +%s)"
+  if [ "${STAGING}" = false ] && [ "${force_mode}" = true ]; then
+    if ! budget_can_issue_prod "${RENEWAL_HISTORY_FILE}" "${now_s}" "${PROD_WEEKLY_BUDGET}"; then
+      bashio::log.warning "Production 7-day certificate budget (${PROD_WEEKLY_BUDGET}/week) reached; rejecting forced renewal to protect Let's Encrypt rate limits."
+      state_set_last_command "force_renew" "rejected_rate_limit" "7-day production budget reached (${PROD_WEEKLY_BUDGET}/week)"
+      flush_and_notify
+      flock -u 9
+      return 3
+    fi
+  fi
+
+  state_set_addon_status "renewing_cert"
+  sync_cert_state "renewing"
+  flush_and_notify
+
+  run_certbot_for_effective_domains
+  local rc=$?
+
+  LE_UPDATE="$(date +%s)"
+
+  if [ "${rc}" -ne 0 ]; then
+    bashio::log.warning "Certbot renewal failed with exit code ${rc}. Existing certificates in ${CERT_DIR} were preserved. Will retry in 3 hours."
+    LE_UPDATE_SUCCESS=false
+    state_set_addon_status "error"
+    refresh_cert_cache --force
+    sync_cert_state "" "failed"
+    flush_and_notify
+    flock -u 9
+    return 1
+  fi
+
+  # Record production issuance in rolling 7-day budget
+  if [ "${STAGING}" = false ]; then
+    budget_record_issuance "${RENEWAL_HISTORY_FILE}" "${LE_UPDATE}"
+  fi
+
   LE_UPDATE_SUCCESS=true
-  bashio::log.info "Successfully renewed and deployed wildcard certificate for: ${domains_array[*]}"
+  refresh_cert_cache --force
+
+  local result_label="success"
+  if [ "${#excluded_domains_array[@]}" -gt 0 ]; then
+    result_label="degraded_success"
+    state_set_addon_status "degraded"
+    bashio::log.warning "Deployed degraded certificate covering: ${effective_domains_array[*]} (excluded: ${excluded_domains_array[*]})."
+  else
+    state_set_addon_status "idle"
+    bashio::log.info "Successfully renewed and deployed certificate for: ${effective_domains_array[*]}"
+  fi
+
+  sync_cert_state "" "${result_label}" "$(iso_now)"
+  flush_and_notify
+  flock -u 9
   return 0
+}
+
+# Run DDNS IP updates for all providers that need an update this cycle
+function run_ddns_updates() {
+  local force_ddns="${1:-false}"
+  local now_s
+  now_s="$(date +%s)"
+  local heartbeat_due=false
+  if [ "${LAST_DDNS_HEARTBEAT}" -eq 0 ] || [ $((now_s - LAST_DDNS_HEARTBEAT)) -ge "${DDNS_HEARTBEAT_SECONDS}" ]; then
+    heartbeat_due=true
+  fi
+
+  # Track per-provider attempts, drift, and results for this cycle
+  declare -A prov_attempted=()
+  declare -A prov_failed=()
+  declare -A prov_err=()
+  declare -A prov_drifted=()
+  declare -A domain_needs_update=()
+  local any_provider_needed=false
+  local any_drifted=false
+  local domain prov st
+
+  for domain in "${raw_domains[@]}"; do
+    [[ "${domain}" == *"*."* ]] && continue
+    prov="$(provider_for_domain "${domain}")"
+    st="$(state_get_provider_status "${prov}")"
+
+    if [ "${force_ddns}" = true ] || [ "${ip_changed}" = true ] || [ "${heartbeat_due}" = true ] || [ "${st}" != "healthy" ]; then
+      domain_needs_update["${domain}"]=1
+      any_provider_needed=true
+    elif [ "${wan_ok}" = true ] && domain_ip_drifted "${domain}" "${ipv4}" "${ipv6}"; then
+      domain_needs_update["${domain}"]=1
+      prov_drifted["${prov}"]=true
+      any_drifted=true
+      any_provider_needed=true
+    fi
+  done
+
+  if [ "${any_provider_needed}" = false ]; then
+    bashio::log.debug "Public IP unchanged, DNS matches, and all providers healthy (next heartbeat in $((DDNS_HEARTBEAT_SECONDS - (now_s - LAST_DDNS_HEARTBEAT)))s); skipping DDNS API calls."
+    return 0
+  fi
+
+  # Avoid flipping addon_status on quiet background heartbeats (prevents HA Recorder churn)
+  if [ "${force_ddns}" = true ] || [ "${ip_changed}" = true ] || [ "${any_drifted}" = true ]; then
+    state_set_addon_status "updating_ddns"
+    flush_and_notify
+  fi
+
+  for domain in "${raw_domains[@]}"; do
+    [[ "${domain}" == *"*."* ]] && continue
+    if [ "${domain_needs_update[${domain}]:-0}" -ne 1 ]; then
+      continue
+    fi
+    prov="$(provider_for_domain "${domain}")"
+
+    prov_attempted["${prov}"]=1
+    prov_failed["${prov}"]="${prov_failed[${prov}]:-0}"
+
+    if [ "${prov}" = "duckdns" ]; then
+      if [ -z "${Duck_Token}" ]; then
+        bashio::log.warning "Domain ${domain}: duck_token is not configured."
+        prov_failed["duckdns"]=1
+        prov_err["duckdns"]="auth_error:duck_token not configured"
+        continue
+      fi
+
+      local duck_ok=false
+      if [ -n "${ipv4}" ]; then
+        bashio::log.debug "Domain ${domain}: Updating DuckDNS IPv4: ${ipv4}"
+        local duck_ipv4_resp
+        if duck_ipv4_resp="$(curl -s -f -m 15 "https://www.duckdns.org/update?domains=${domain}&token=${Duck_Token}&ip=${ipv4}" 2>&1)"; then
+          bashio::log.debug "Domain ${domain}: DuckDNS IPv4 response: ${duck_ipv4_resp}"
+          if [[ "${duck_ipv4_resp}" == OK* ]]; then
+            duck_ok=true
+          else
+            prov_failed["duckdns"]=1
+            prov_err["duckdns"]="auth_error:DuckDNS rejected update (${duck_ipv4_resp})"
+          fi
+        else
+          prov_failed["duckdns"]=1
+          prov_err["duckdns"]="DuckDNS IPv4 request failed"
+        fi
+      fi
+
+      if [ -n "${ipv6}" ]; then
+        bashio::log.debug "Domain ${domain}: Updating DuckDNS IPv6: ${ipv6}"
+        local duck_ipv6_resp
+        if duck_ipv6_resp="$(curl -s -f -m 15 "https://www.duckdns.org/update?domains=${domain}&token=${Duck_Token}&ipv6=${ipv6}" 2>&1)"; then
+          bashio::log.debug "Domain ${domain}: DuckDNS IPv6 response: ${duck_ipv6_resp}"
+          [[ "${duck_ipv6_resp}" == OK* ]] && duck_ok=true
+        else
+          if [ "${duck_ok}" = false ]; then
+            prov_failed["duckdns"]=1
+            prov_err["duckdns"]="DuckDNS IPv6 request failed"
+          fi
+        fi
+      fi
+
+      if [ -z "${ipv4}" ] && [ -z "${ipv6}" ]; then
+        prov_failed["duckdns"]=1
+        prov_err["duckdns"]="No public IPv4 or IPv6 available"
+      fi
+
+    elif [ "${prov}" = "freemyip" ]; then
+      if [ -z "${Freemyip_Token}" ]; then
+        bashio::log.warning "Domain ${domain}: freemyip_token is not configured."
+        prov_failed["freemyip"]=1
+        prov_err["freemyip"]="auth_error:freemyip_token not configured"
+        continue
+      fi
+
+      local fmi_ok=false
+      if [ -n "${ipv4}" ]; then
+        bashio::log.debug "Domain ${domain}: Updating FreeMyIP IPv4: ${ipv4}"
+        local fmi_ipv4_resp
+        if fmi_ipv4_resp="$(curl -s -f -m 15 "https://freemyip.com/update?token=${Freemyip_Token}&domain=${domain}&myip=${ipv4}" 2>&1)"; then
+          bashio::log.debug "Domain ${domain}: FreeMyIP IPv4 response: ${fmi_ipv4_resp}"
+          if [[ -n "${fmi_ipv4_resp}" && "${fmi_ipv4_resp}" != ERROR* ]]; then
+            fmi_ok=true
+          else
+            prov_failed["freemyip"]=1
+            prov_err["freemyip"]="auth_error:FreeMyIP rejected update (${fmi_ipv4_resp})"
+          fi
+        else
+          prov_failed["freemyip"]=1
+          prov_err["freemyip"]="FreeMyIP IPv4 request failed"
+        fi
+      fi
+
+      if [ -n "${ipv6}" ]; then
+        bashio::log.debug "Domain ${domain}: Updating FreeMyIP IPv6: ${ipv6}"
+        local fmi_ipv6_resp
+        if fmi_ipv6_resp="$(curl -s -f -m 15 "https://freemyip.com/update?token=${Freemyip_Token}&domain=${domain}&myip=${ipv6}" 2>&1)"; then
+          bashio::log.debug "Domain ${domain}: FreeMyIP IPv6 response: ${fmi_ipv6_resp}"
+          [[ -n "${fmi_ipv6_resp}" && "${fmi_ipv6_resp}" != ERROR* ]] && fmi_ok=true
+        else
+          if [ "${fmi_ok}" = false ]; then
+            prov_failed["freemyip"]=1
+            prov_err["freemyip"]="FreeMyIP IPv6 request failed"
+          fi
+        fi
+      fi
+
+      if [ -z "${ipv4}" ] && [ -z "${ipv6}" ]; then
+        prov_failed["freemyip"]=1
+        prov_err["freemyip"]="No public IPv4 or IPv6 available"
+      fi
+
+    else
+      if [ -z "${Dynu_Token}" ]; then
+        bashio::log.warning "Domain ${domain}: dynu_token is not configured."
+        prov_failed["dynu"]=1
+        prov_err["dynu"]="auth_error:dynu_token not configured"
+        continue
+      fi
+
+      if [ -n "${ipv4}" ] || [ -n "${ipv6}" ]; then
+        bashio::log.debug "Domain ${domain}: Updating DynuDNS IPv4: ${ipv4} & IPv6: ${ipv6}"
+        local dynu_id dynu_payload dynu_ip_resp
+        dynu_id="$(get_dynu_domain_id "${domain}" "${Dynu_Token}")"
+        if [ $? -eq 0 ] && [ -n "${dynu_id}" ]; then
+          dynu_payload="$(jq -n \
+            --arg name "${domain}" \
+            --arg ipv4 "${ipv4}" \
+            --arg ipv6 "${ipv6}" \
+            --argjson wc "${WILDCARD}" \
+            '{name: $name, ipv4Address: $ipv4, ipv6Address: $ipv6, ipv4WildcardAlias: $wc, ipv6WildcardAlias: $wc}')"
+          if dynu_ip_resp="$(curl -s -f -m 20 -X POST \
+            -H "API-Key: ${Dynu_Token}" \
+            -H "Content-Type: application/json" \
+            "https://api.dynu.com/v2/dns/${dynu_id}" \
+            -d "${dynu_payload}" 2>&1)"; then
+            bashio::log.debug "Domain ${domain}: DynuDNS update response: ${dynu_ip_resp}"
+          else
+            prov_failed["dynu"]=1
+            prov_err["dynu"]="DynuDNS IP update request failed"
+          fi
+        else
+          bashio::log.warning "Domain ${domain}: Skipping DynuDNS IP update (failed to resolve Dynu domain ID)."
+          prov_failed["dynu"]=1
+          prov_err["dynu"]="Failed to resolve DynuDNS domain ID"
+        fi
+      else
+        prov_failed["dynu"]=1
+        prov_err["dynu"]="No public IPv4 or IPv6 available"
+      fi
+    fi
+  done
+
+  # Detect simultaneous multi-provider failure (indicates transient local WAN drop, not single provider outage)
+  local attempted_count="${#prov_attempted[@]}"
+  local failed_count=0
+  for prov in "${!prov_attempted[@]}"; do
+    if [ "${prov_failed[${prov}]:-0}" -ne 0 ]; then
+      failed_count=$((failed_count + 1))
+    fi
+  done
+
+  local cycle_wan_ok="${wan_ok}"
+  if [ "${attempted_count}" -gt 1 ] && [ "${failed_count}" -eq "${attempted_count}" ]; then
+    # Check if all failures were non-auth network failures
+    local all_network=true
+    for prov in "${!prov_attempted[@]}"; do
+      if [[ "${prov_err[${prov}]:-}" == auth_error:* ]]; then
+        all_network=false
+        break
+      fi
+    done
+    if [ "${all_network}" = true ]; then
+      bashio::log.warning "All ${attempted_count} DDNS providers failed simultaneously; treating as local WAN glitch (provider health counters preserved)."
+      cycle_wan_ok=false
+    fi
+  fi
+
+  for prov in "${!prov_attempted[@]}"; do
+    if [ "${prov_failed[${prov}]:-0}" -eq 0 ]; then
+      state_record_provider_result "${prov}" "true" "" "${PROVIDER_FAILURE_THRESHOLD}" "${PROVIDER_RECOVERY_THRESHOLD}" "${cycle_wan_ok}" "${ipv4}" "${ipv6}" "${prov_drifted[${prov}]:-false}"
+    else
+      state_record_provider_result "${prov}" "false" "${prov_err[${prov}]:-Update failed}" "${PROVIDER_FAILURE_THRESHOLD}" "${PROVIDER_RECOVERY_THRESHOLD}" "${cycle_wan_ok}"
+    fi
+  done
+
+  if [ "${heartbeat_due}" = true ] && [ "${failed_count}" -eq 0 ]; then
+    LAST_DDNS_HEARTBEAT="${now_s}"
+  fi
+
+  if [ "${#excluded_domains_array[@]}" -gt 0 ]; then
+    state_set_addon_status "degraded"
+  else
+    state_set_addon_status "idle"
+  fi
+  flush_and_notify
+}
+
+# Return 0 if every currently excluded domain's backing provider has recovered (passed hysteresis)
+function all_excluded_providers_recovered() {
+  [ "${#excluded_domains_array[@]}" -gt 0 ] || return 1
+  local d backing_domain alias_target prov
+  for d in "${excluded_domains_array[@]}"; do
+    backing_domain="${d#\*.}"
+    if [ -f "${OPTIONS_FILE}" ]; then
+      alias_target="$(jq -r --arg dom "${backing_domain}" '.aliases[]? | select(.domain == $dom) | .alias // empty' "${OPTIONS_FILE}" 2>/dev/null | head -n 1)"
+      [ -n "${alias_target}" ] && backing_domain="${alias_target}"
+    fi
+    prov="$(provider_for_domain "${backing_domain}")"
+    if ! state_is_provider_healthy_for_cert "${prov}"; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+# Handle a fixed-enum IPC command from mqtt_bridge.py
+function handle_ipc_command() {
+  local cmd="$1"
+  case "${cmd}" in
+    FORCE_DDNS)
+      bashio::log.info "Executing admin-triggered Force DDNS IP Update..."
+      get_public_ip
+      run_ddns_updates "true"
+      state_set_last_command "force_ddns" "completed" "DDNS update cycle finished"
+      flush_and_notify
+      ;;
+    FORCE_RENEW)
+      bashio::log.info "Executing admin-triggered Force Certificate Renewal..."
+      if bashio::config.true 'lets_encrypt.accept_terms'; then
+        if le_renew "true"; then
+          state_set_last_command "force_renew" "completed" "Certificate renewed successfully"
+        else
+          local rc=$?
+          if [ "${rc}" -eq 2 ]; then
+            state_set_last_command "force_renew" "rejected_busy" "Renewal already in progress"
+          elif [ "${rc}" -ne 3 ]; then
+            state_set_last_command "force_renew" "failed" "Certbot renewal failed (live cert preserved)"
+          fi
+        fi
+      else
+        state_set_last_command "force_renew" "rejected_disabled" "lets_encrypt.accept_terms is false"
+      fi
+      flush_and_notify
+      ;;
+    *)
+      bashio::log.warning "Ignoring unknown IPC command token."
+      ;;
+  esac
 }
 
 ########################
@@ -451,20 +996,32 @@ function le_renew() {
 # Self-heal if a previous crash left a live cert/key missing while a .bak exists
 recover_missing_certs_from_backup
 
-# Ensure persistent Let's Encrypt directory exists
-mkdir -p "${LE_DIR}" "${LE_WORK_DIR}" "${LE_LOGS_DIR}"
+# Ensure persistent Let's Encrypt and runtime IPC directories exist
+mkdir -p "${LE_DIR}" "${LE_WORK_DIR}" "${LE_LOGS_DIR}" "${IPC_DIR}"
+chmod 700 "${LE_DIR}" "${IPC_DIR}" 2>/dev/null || true
+rm -f "${CMD_FIFO}"
+mkfifo -m 600 "${CMD_FIFO}"
+# Keep FIFO open read-write on FD 8 so `read -t` blocks cleanly without immediate EOF
+exec 8<>"${CMD_FIFO}"
 
-# Get initial public IP and configured domains
+# Initialize state (pruning any removed providers/domains) & load domains
+get_domains_arrays
+state_init "${STATE_FILE}" "${OPTIONS_FILE}" "${ADDON_VERSION}"
+
+# Initial public IP and certificate inspection
 get_public_ip
 bashio::log.info "Initial IPv4: ${ipv4:-unavailable}"
 bashio::log.info "Initial IPv6: ${ipv6:-unavailable}"
 
-get_domains_arrays
-check_domains_match
+refresh_cert_cache --force
+sync_cert_state
+flush_and_notify
 
-if [ "${domains_in_cert_match}" = true ] && ! is_staging_mismatch; then
+# Launch zero-permission MQTT bridge if enabled
+ensure_mqtt_bridge
+
+if cert_matches_domain_list "${domains_array[@]}" && ! is_staging_mismatch; then
   bashio::log.info "Current certificate in ${CERT_DIR} matches configured domains."
-  get_cert_expiry
   get_month_epoch
   if [ "${expiry_epoch}" -ge "${one_month}" ]; then
     bashio::log.info "Current certificate is valid for more than 30 days; renewal not needed yet."
@@ -475,104 +1032,45 @@ else
   bashio::log.warning "Certificate renewal is required (missing cert, domain change, or staging change)."
 fi
 
-# Main DDNS + certificate renewal loop
+# Main DDNS + resilient certificate renewal + instant IPC command loop
 while true; do
+  ensure_mqtt_bridge
   get_public_ip
+  run_ddns_updates "false"
 
-  # Update DDNS providers for each base domain
-  for domain in "${raw_domains[@]}"; do
-    # Skip wildcard entries for IP updates
-    if [[ "${domain}" == *"*."* ]]; then
-      continue
-    fi
-
-    if [[ "${domain}" == *"duckdns.org" ]]; then
-      if [ -z "${Duck_Token}" ]; then
-        bashio::log.warning "Domain ${domain}: Skipping DuckDNS update because duck_token is not configured."
-        continue
-      fi
-
-      if [ -n "${ipv4}" ]; then
-        bashio::log.debug "Domain ${domain}: Updating DuckDNS with IPv4: ${ipv4}"
-        duck_ipv4_resp="$(curl -s -f -m 10 "https://www.duckdns.org/update?domains=${domain}&token=${Duck_Token}&ip=${ipv4}")"
-        bashio::log.debug "Domain ${domain}: DuckDNS IPv4 response: ${duck_ipv4_resp}"
-      else
-        bashio::log.warning "Domain ${domain}: Skipping DuckDNS IPv4 update (IPv4 is empty)."
-      fi
-
-      if [ -n "${ipv6}" ]; then
-        bashio::log.debug "Domain ${domain}: Updating DuckDNS with IPv6: ${ipv6}"
-        duck_ipv6_resp="$(curl -s -f -m 10 "https://www.duckdns.org/update?domains=${domain}&token=${Duck_Token}&ipv6=${ipv6}")"
-        bashio::log.debug "Domain ${domain}: DuckDNS IPv6 response: ${duck_ipv6_resp}"
-      else
-        bashio::log.debug "Domain ${domain}: Skipping DuckDNS IPv6 update (IPv6 is empty)."
-      fi
-
-    elif [[ "${domain}" == *"freemyip.com" ]]; then
-      if [ -z "${Freemyip_Token}" ]; then
-        bashio::log.warning "Domain ${domain}: Skipping FreeMyIP update because freemyip_token is not configured."
-        continue
-      fi
-
-      if [ -n "${ipv4}" ]; then
-        bashio::log.debug "Domain ${domain}: Updating FreeMyIP with IPv4: ${ipv4}"
-        freemyip_ipv4_resp="$(curl -s -f -m 10 "https://freemyip.com/update?token=${Freemyip_Token}&domain=${domain}&myip=${ipv4}")"
-        bashio::log.debug "Domain ${domain}: FreeMyIP IPv4 response: ${freemyip_ipv4_resp}"
-      fi
-
-      if [ -n "${ipv6}" ]; then
-        bashio::log.debug "Domain ${domain}: Updating FreeMyIP with IPv6: ${ipv6}"
-        freemyip_ipv6_resp="$(curl -s -f -m 10 "https://freemyip.com/update?token=${Freemyip_Token}&domain=${domain}&myip=${ipv6}")"
-        bashio::log.debug "Domain ${domain}: FreeMyIP IPv6 response: ${freemyip_ipv6_resp}"
-      fi
-
-    else
-      # Any other domain is handled via DynuDNS
-      if [ -z "${Dynu_Token}" ]; then
-        bashio::log.warning "Domain ${domain}: Skipping DynuDNS update because dynu_token is not configured."
-        continue
-      fi
-
-      if [ -n "${ipv4}" ] || [ -n "${ipv6}" ]; then
-        bashio::log.debug "Domain ${domain}: Updating DynuDNS with IPv4: ${ipv4} & IPv6: ${ipv6}"
-
-        DynuDomainId="$(get_dynu_domain_id "${domain}" "${Dynu_Token}")"
-        if [ $? -eq 0 ] && [ -n "${DynuDomainId}" ]; then
-          dynu_payload="$(jq -n \
-            --arg name "${domain}" \
-            --arg ipv4 "${ipv4}" \
-            --arg ipv6 "${ipv6}" \
-            --argjson wc "${WILDCARD}" \
-            '{name: $name, ipv4Address: $ipv4, ipv6Address: $ipv6, ipv4WildcardAlias: $wc, ipv6WildcardAlias: $wc}')"
-          dynu_ip_resp="$(curl -s -f -m 20 -X POST \
-            -H "API-Key: ${Dynu_Token}" \
-            -H "Content-Type: application/json" \
-            "https://api.dynu.com/v2/dns/${DynuDomainId}" \
-            -d "${dynu_payload}")"
-          bashio::log.debug "Domain ${domain}: DynuDNS update response: ${dynu_ip_resp}"
-        else
-          bashio::log.warning "Domain ${domain}: Skipping DynuDNS IP update (failed to resolve Dynu domain ID)."
-        fi
-      else
-        bashio::log.debug "Domain ${domain}: Skipping DynuDNS IP update (IPv4 & IPv6 are empty)."
-      fi
-    fi
-  done
+  # Update cached cert state (only parses disk if mtime:size changed; updates days_remaining at most once/day)
+  refresh_cert_cache
+  sync_cert_state
+  flush_and_notify
 
   now="$(date +%s)"
   elapsed=$((now - LE_UPDATE))
   bashio::log.debug "Time now: ${now}, last cert attempt: ${LE_UPDATE} (elapsed: ${elapsed}s)"
 
   if bashio::config.true 'lets_encrypt.accept_terms'; then
-    if [ "${LE_UPDATE}" -eq 0 ] || [ "${elapsed}" -ge "${RENEW_CHECK_INTERVAL}" ]; then
+    # Check for degraded auto-healing: previously excluded domains are now all healthy again!
+    auto_heal_due=false
+    if all_excluded_providers_recovered \
+       && [ $((now - LAST_DEGRADED_RECOVERY_ATTEMPT)) -ge "${RECOVERY_EXPAND_COOLDOWN}" ]; then
+      if [ "${STAGING}" = true ] || budget_can_issue_prod "${RENEWAL_HISTORY_FILE}" "${now}" "${PROD_WEEKLY_BUDGET}"; then
+        bashio::log.info "All previously unhealthy providers have recovered; scheduling automatic certificate expansion back to full SAN list."
+        LAST_DEGRADED_RECOVERY_ATTEMPT="${now}"
+        auto_heal_due=true
+      fi
+    fi
+
+    if [ "${auto_heal_due}" = true ] || [ "${LE_UPDATE}" -eq 0 ] || [ "${elapsed}" -ge "${RENEW_CHECK_INTERVAL}" ]; then
       bashio::log.debug "Running scheduled certificate check/renewal..."
-      le_renew
+      le_renew "false"
     elif [ "${LE_UPDATE_SUCCESS}" = false ] && [ "${elapsed}" -ge "${RENEW_RETRY_INTERVAL}" ]; then
       bashio::log.warning "Retrying failed certificate renewal after 3-hour backoff..."
-      le_renew
+      le_renew "false"
     fi
   fi
 
-  bashio::log.debug "Sleeping for ${WAIT_TIME} seconds..."
-  sleep "${WAIT_TIME}"
+  bashio::log.debug "Waiting up to ${WAIT_TIME}s (or instant MQTT command)..."
+  ipc_cmd=""
+  if IFS= read -r -t "${WAIT_TIME}" ipc_cmd <&8; then
+    [ -n "${ipc_cmd}" ] && handle_ipc_command "${ipc_cmd}"
+  fi
 done
