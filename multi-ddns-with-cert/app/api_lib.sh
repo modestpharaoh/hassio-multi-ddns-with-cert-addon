@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
+# shellcheck disable=SC2016
 
 # Lightweight dual-mode logging helpers:
 # - Inside run.sh (where bashio is loaded): delegates to bashio::log.*
@@ -99,7 +100,9 @@ function is_valid_ipv4() {
 # Validate IPv6 address format (hex digits & colons, max 45 chars)
 function is_valid_ipv6() {
   local ip="${1:-}"
-  [ "${#ip}" -ge 2 ] && [ "${#ip}" -le 45 ] || return 1
+  if [ "${#ip}" -lt 2 ] || [ "${#ip}" -gt 45 ]; then
+    return 1
+  fi
   [[ "${ip}" == *:* ]] || return 1
   [[ "${ip}" =~ ^[0-9A-Fa-f:.]+$ ]] || return 1
   return 0
@@ -495,13 +498,13 @@ function rm_dynu_txt_records() {
     | jq -r '.dnsRecords[]? | select(.recordType == "TXT" and .nodeName == "_acme-challenge") | .id // empty' 2>/dev/null)"
   log_debug "Domain ${domain}: _acme-challenge TXT record IDs to delete: ${records:-none}"
 
-  for record in ${records}; do
+  while IFS= read -r record; do
     [[ "${record}" =~ ^[0-9]+$ ]] || continue
     log_debug "Domain ${domain}: Deleting DynuDNS TXT record ID: ${record}"
     del_resp="$(curl_secret_cfg 15 "https://api.dynu.com/v2/dns/${domain_id}/record/${record}" "API-Key: ${dynu_token}" \
       -X DELETE -H "accept: application/json" 2>/dev/null || true)"
     log_debug "Domain ${domain}: Record ID ${record} delete response: ${del_resp}"
-  done
+  done <<< "${records}"
 
   return 0
 }

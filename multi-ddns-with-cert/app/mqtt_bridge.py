@@ -15,6 +15,7 @@ Features:
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hmac
 import json
@@ -25,9 +26,10 @@ import ssl
 import sys
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any
 
 TOPIC_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 PROVIDER_LABELS = {
@@ -44,7 +46,7 @@ MAX_MQTT_PAYLOAD_BYTES = 4096
 ALLOWED_CA_CERT_DIR = Path("/ssl")
 
 
-def utc_iso(ts: Optional[float] = None) -> str:
+def utc_iso(ts: float | None = None) -> str:
     dt = datetime.fromtimestamp(ts if ts is not None else time.time(), tz=timezone.utc)
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -54,7 +56,7 @@ def log_msg(level: str, msg: str) -> None:
     order = {"off": 0, "fatal": 1, "error": 2, "warning": 3, "notice": 4, "info": 5, "debug": 6, "trace": 7, "all": 8}
     if order.get(level.lower(), 5) > order.get(configured, 5):
         return
-    stamp = datetime.now().strftime("%y-%m-%d %H:%M:%S")
+    stamp = datetime.now().astimezone().strftime("%y-%m-%d %H:%M:%S")
     stream = sys.stderr if level.upper() in ("ERROR", "FATAL") else sys.stdout
     print(f"[{stamp}] {level.upper()}: [mqtt] {msg}", file=stream, flush=True)
 
@@ -88,8 +90,8 @@ def build_device_discovery_payload(
     *,
     base_topic: str,
     version: str,
-    providers: List[str],
-) -> Dict[str, Any]:
+    providers: list[str],
+) -> dict[str, Any]:
     """Build a unified Home Assistant Device Discovery payload.
 
     Strictly read-only entities (sensors & binary_sensors); no button entities are exposed
@@ -100,7 +102,7 @@ def build_device_discovery_payload(
     cmd_result_topic = f"{base_topic}/command/result"
     avail_topic = f"{base_topic}/status"
 
-    cmps: Dict[str, Any] = {
+    cmps: dict[str, Any] = {
         "addon_status": {
             "platform": "sensor",
             "name": "Status",
@@ -285,7 +287,7 @@ class MqttBridge:
         fifo_path: Path = Path("/run/addon/cmd.fifo"),
         lock_path: Path = Path("/run/addon/renew.lock"),
         version: str = "4.0.0",
-        client_factory: Optional[Callable[[str], Any]] = None,
+        client_factory: Callable[[str], Any] | None = None,
         now_fn: Callable[[], float] = time.time,
     ) -> None:
         self.options_path = Path(options_path)
@@ -348,14 +350,14 @@ class MqttBridge:
         self.client: Any = None
         self.connected: bool = False
         self._pub_lock = threading.RLock()
-        self._last_published: Dict[str, str] = {}
-        self._last_discovery_providers: Optional[Tuple[str, ...]] = None
+        self._last_published: dict[str, str] = {}
+        self._last_discovery_providers: tuple[str, ...] | None = None
         self._last_force_renew_ts: float = 0.0
         self._last_state_mtime: float = 0.0
         self._wake_event = threading.Event()
         self._stop_event = threading.Event()
 
-    def _resolve_safe_ca_cert(self) -> Optional[str]:
+    def _resolve_safe_ca_cert(self) -> str | None:
         if not self.ca_cert:
             return None
         try:
@@ -416,7 +418,7 @@ class MqttBridge:
             self._last_published[topic] = serialized
             return True
 
-    def publish_discovery(self, providers: List[str], *, force: bool = False) -> bool:
+    def publish_discovery(self, providers: list[str], *, force: bool = False) -> bool:
         with self._pub_lock:
             if not self.connected or self.client is None:
                 return False
@@ -531,7 +533,7 @@ class MqttBridge:
             log_msg("warning", f"Failed writing IPC command {token} to {self.fifo_path}: {exc}")
             return False
 
-    def handle_command_message(self, topic: str, payload_bytes: bytes, retain: bool) -> Tuple[str, str]:
+    def handle_command_message(self, topic: str, payload_bytes: bytes, retain: bool) -> tuple[str, str]:
         """Process an incoming MQTT message with strict security & rate-limit guardrails.
 
         Returns (status, reason) for logging & deterministic unit testing.
@@ -642,24 +644,20 @@ class MqttBridge:
         try:
             while not self._stop_event.is_set():
                 if self.connected and self.state_path.is_file():
-                    try:
+                    with contextlib.suppress(OSError):
                         mtime = self.state_path.stat().st_mtime
                         if mtime != self._last_state_mtime:
                             self._last_state_mtime = mtime
                             self.publish_state(force=False)
-                    except OSError:
-                        pass
                 self._wake_event.wait(timeout=30.0)
                 self._wake_event.clear()
         finally:
             if self.client is not None:
-                try:
+                with contextlib.suppress(Exception):
                     if self.connected:
                         self.client.publish(self.avail_topic, payload="offline", qos=1, retain=True)
                     self.client.loop_stop()
                     self.client.disconnect()
-                except Exception:  # noqa: BLE001
-                    pass
         return 0
 
 

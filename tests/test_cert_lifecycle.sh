@@ -98,8 +98,6 @@ rm -f "${TMPDIR}/ssl/privkey.pem"
   cert_domains_array=()
   domains_array=()
   main_domains_array=()
-  domain_args=()
-  main_domain_args=()
   raw_domains=()
   effective_domains_array=()
   effective_main_domains_array=()

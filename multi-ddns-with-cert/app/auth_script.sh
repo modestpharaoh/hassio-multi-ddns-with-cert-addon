@@ -71,8 +71,7 @@ else
     log_error "Domain ${domain}: dynu_token is not configured; cannot deploy DynuDNS challenge!"
     deploy_rc=1
   else
-    DOMAINID="$(get_dynu_domain_id "${target_domain}" "${DYNU_TOKEN}")"
-    if [ $? -eq 0 ] && [ -n "${DOMAINID}" ]; then
+    if DOMAINID="$(get_dynu_domain_id "${target_domain}" "${DYNU_TOKEN}")" && [ -n "${DOMAINID}" ]; then
       rm_dynu_txt_records "${target_domain}" "${DYNU_TOKEN}" "${DOMAINID}"
       deploy_dynu_txt_record "${target_domain}" "${DYNU_TOKEN}" "${TXT_VALUE}" "${DOMAINID}" "${domain}"
       deploy_rc=$?

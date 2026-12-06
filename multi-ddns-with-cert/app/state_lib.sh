@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
+# shellcheck disable=SC2016
 
 # State management, provider health tracking, token sanitization,
 # degraded-domain filtering, and 7-day Certbot issuance budget helpers.
@@ -364,10 +365,11 @@ function state_get_persisted_excluded_domains() {
 }
 
 # Compute effective vs excluded domains based on current provider health and OPTIONS_FILE aliases.
-# Populates global arrays:
+# Populates global arrays consumed by run.sh:
 #   effective_domains_array, effective_main_domains_array,
 #   effective_domain_args, effective_main_domain_args, excluded_domains_array
 # Usage: compute_effective_domains "$allow_exclude(true|false)" "$options_file" "${configured_domains[@]}"
+# shellcheck disable=SC2034
 function compute_effective_domains() {
   local allow_exclude="$1"
   local options_file="$2"

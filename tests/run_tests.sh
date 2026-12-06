@@ -23,6 +23,20 @@ else
   echo "SKIP: shellcheck not installed locally"
 fi
 
+echo "=== 3b. Ruff Python lint (if installed) ==="
+RUFF_BIN=""
+if command -v ruff >/dev/null 2>&1; then
+  RUFF_BIN="ruff"
+elif [ -x "${HOME}/.local/bin/ruff" ]; then
+  RUFF_BIN="${HOME}/.local/bin/ruff"
+fi
+if [ -n "${RUFF_BIN}" ]; then
+  "${RUFF_BIN}" check "${ROOT_DIR}/multi-ddns-with-cert/app/mqtt_bridge.py" "${ROOT_DIR}/tests/test_mqtt_bridge.py"
+  echo "PASS: ruff"
+else
+  echo "SKIP: ruff not installed locally"
+fi
+
 echo "=== 4. Bash unit & integration tests ==="
 bash "${ROOT_DIR}/tests/test_provider_health.sh"
 bash "${ROOT_DIR}/tests/test_dns_hooks.sh"

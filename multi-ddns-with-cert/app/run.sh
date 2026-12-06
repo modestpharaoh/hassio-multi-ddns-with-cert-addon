@@ -1,5 +1,6 @@
 #!/usr/bin/with-contenv bashio
 # shellcheck shell=bash
+# shellcheck disable=SC2016
 
 # Logs should include the date/time.
 export __BASHIO_LOG_TIMESTAMP="%y-%m-%d %T"
@@ -125,9 +126,17 @@ export Duck_Token="${DUCK_TOKEN}"
 export LE_DIR CERT_DIR CERTFILE KEYFILE CERT_NAME
 export STATE_FILE RENEWAL_HISTORY_FILE OPTIONS_FILE CMD_FIFO RENEW_LOCK_FILE IPC_DIR AUTH_CHALLENGE_QUEUE
 
-bashio::log.debug "Dynu Token: $([ -n "${Dynu_Token}" ] && echo "configured" || echo "not configured")"
-bashio::log.debug "FreeMyIP Token: $([ -n "${Freemyip_Token}" ] && echo "configured" || echo "not configured")"
-bashio::log.debug "DuckDNS Token: $([ -n "${Duck_Token}" ] && echo "configured" || echo "not configured")"
+function token_status_label() {
+  if [ -n "${1:-}" ]; then
+    echo "configured"
+  else
+    echo "not configured"
+  fi
+}
+
+bashio::log.debug "Dynu Token: $(token_status_label "${Dynu_Token}")"
+bashio::log.debug "FreeMyIP Token: $(token_status_label "${Freemyip_Token}")"
+bashio::log.debug "DuckDNS Token: $(token_status_label "${Duck_Token}")"
 bashio::log.debug "Policy: ${UNHEALTHY_PROVIDER_POLICY}, grace=${DEGRADED_GRACE_DAYS}d, fail_thresh=${PROVIDER_FAILURE_THRESHOLD}, recover_thresh=${PROVIDER_RECOVERY_THRESHOLD}, mqtt=${MQTT_ENABLED}"
 
 prv_ipv4=""
@@ -148,8 +157,6 @@ one_month=0
 # Configured domains & working arrays
 domains_array=()
 main_domains_array=()
-domain_args=()
-main_domain_args=()
 raw_domains=()
 effective_domains_array=()
 effective_main_domains_array=()
@@ -379,8 +386,6 @@ function get_cert_days_remaining() {
 
 # Build domain arrays from /data/options.json safely (without glob expansion on wildcards)
 function get_domains_arrays() {
-  domain_args=()
-  main_domain_args=()
   domains_array=()
   main_domains_array=()
   raw_domains=()
@@ -401,10 +406,8 @@ function get_domains_arrays() {
   if [ "${#all_domains_raw[@]}" -gt 0 ]; then
     while IFS= read -r d; do
       [ -n "${d}" ] || continue
-      domain_args+=("--domain" "${d}")
       domains_array+=("${d}")
       if [[ "${d}" != *"*."* ]]; then
-        main_domain_args+=("--domain" "${d}")
         main_domains_array+=("${d}")
       fi
     done < <(printf '%s\n' "${all_domains_raw[@]}" | sort -u)
@@ -691,22 +694,18 @@ function le_renew() {
   local unhealthy_excluded_count="${#excluded_domains_array[@]}"
 
   # Apply unhealthy_provider_policy
-  local allow_exclude="false"
   if [ "${unhealthy_excluded_count}" -gt 0 ]; then
     case "${UNHEALTHY_PROVIDER_POLICY}" in
       strict)
-        allow_exclude="false"
         compute_effective_domains "false" "${OPTIONS_FILE}" "${domains_array[@]}"
         ;;
       always_skip)
-        allow_exclude="true"
         ;;
       grace_then_skip|*)
         if [ "${cert_missing}" = true ] \
            || [ "${force_mode}" = true ] \
            || [ -z "${days_rem}" ] \
            || [ "${days_rem}" -le "${DEGRADED_GRACE_DAYS}" ]; then
-          allow_exclude="true"
           bashio::log.warning "Degraded renewal triggered (policy=${UNHEALTHY_PROVIDER_POLICY}, days_remaining=${days_rem:-0}, excluded=${excluded_domains_array[*]})."
         else
           # Cert still has > grace_days left: defer shrinking SANs and retry in 3h
@@ -722,7 +721,6 @@ function le_renew() {
           # Cert still valid > 30d and matches configured domains: no action needed yet
           compute_effective_domains "false" "${OPTIONS_FILE}" "${domains_array[@]}"
           excluded_domains_array=()
-          allow_exclude="false"
         fi
         ;;
     esac
@@ -977,8 +975,7 @@ function run_ddns_updates() {
       if [ -n "${ipv4}" ] || [ -n "${ipv6}" ]; then
         bashio::log.debug "Domain ${domain}: Updating DynuDNS IPv4: ${ipv4} & IPv6: ${ipv6}"
         local dynu_id dynu_payload dynu_ip_resp
-        dynu_id="$(get_dynu_domain_id "${domain}" "${Dynu_Token}")"
-        if [ $? -eq 0 ] && [ -n "${dynu_id}" ]; then
+        if dynu_id="$(get_dynu_domain_id "${domain}" "${Dynu_Token}")" && [ -n "${dynu_id}" ]; then
           dynu_payload="$(jq -n \
             --arg name "${domain}" \
             --arg ipv4 "${ipv4}" \

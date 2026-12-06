@@ -7,14 +7,12 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, List, Tuple
-
-import pytest
+from typing import Any
 
 APP_DIR = Path(__file__).resolve().parents[1] / "multi-ddns-with-cert" / "app"
 sys.path.insert(0, str(APP_DIR))
 
-import mqtt_bridge  # noqa: E402
+import mqtt_bridge
 
 
 class FakeMqttClient:
@@ -22,10 +20,10 @@ class FakeMqttClient:
 
     def __init__(self, client_id: str) -> None:
         self.client_id = client_id
-        self.published: List[Tuple[str, str, int, bool]] = []
-        self.subscribed: List[Tuple[str, int]] = []
-        self.will: Tuple[str, str, int, bool] | None = None
-        self.auth: Tuple[str, str | None] | None = None
+        self.published: list[tuple[str, str, int, bool]] = []
+        self.subscribed: list[tuple[str, int]] = []
+        self.will: tuple[str, str, int, bool] | None = None
+        self.auth: tuple[str, str | None] | None = None
         self.on_connect: Any = None
         self.on_disconnect: Any = None
         self.on_message: Any = None
