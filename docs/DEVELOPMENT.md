@@ -9,7 +9,8 @@
 │   └── release.yml                # Tag/version validation, tests, automatic GitHub Release
 ├── docs/
 │   ├── ARCHITECTURE.md            # System architecture, diagrams & IPC design
-│   ├── MQTT.md                    # Mosquitto setup, Discovery reference & HA automations
+│   ├── AUTOMATIONS.md             # Ready-to-use HA automations, notifications & dashboard cards
+│   ├── MQTT.md                    # Mosquitto setup, Discovery reference & admin commands
 │   ├── RELIABILITY.md             # Provider health, degraded renewal & disaster recovery
 │   └── DEVELOPMENT.md             # This file
 ├── multi-ddns-with-cert/
